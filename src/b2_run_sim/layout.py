@@ -3,13 +3,14 @@ from __future__ import annotations
 import csv
 import shutil
 from pathlib import Path
-from random import Random
 
+import numpy as np
 import yaml
 
 from .model import (
     Campaign,
     FilePaths,
+    Interval,
     JobRecord,
     JobState,
     RunStatus,
@@ -20,30 +21,38 @@ from .model import (
     save_status,
     save_trial,
 )
-from .util import linspace, product_combine
+
+
+def _axis(bounds: Interval, count: int) -> np.ndarray:
+    if count < 1:
+        raise ValueError(f"Need at least one grid point; got {count}")
+    if count == 1 and bounds.left != bounds.right:
+        raise ValueError(
+            "If creating only one point, start must equal stop."
+        )
+    return np.linspace(bounds.left, bounds.right, count)
 
 
 def sample_parameters(campaign: Campaign) -> list[dict[str, float]]:
+    names = list(campaign.parameter_bounds)
     if campaign.sampling_type == "grid":
-        per_param = {
-            name: linspace(*campaign.parameter_bounds[name], count)
-            for name, count in campaign.parameter_grid_counts.items()
-        }
-        if per_param.keys() != campaign.parameter_bounds.keys():
+        counts = campaign.parameter_grid_counts
+        if counts is None or set(counts) != set(names):
             raise ValueError(
                 "parameter_grid_counts keys must match parameter_bounds"
             )
-        return product_combine(per_param)
+        axes = [_axis(campaign.parameter_bounds[n], counts[n]) for n in names]
+        grids = np.meshgrid(*axes, indexing="ij")
+        stacked = np.column_stack([g.ravel() for g in grids])
+        return [dict(zip(names, row.tolist())) for row in stacked]
+
     if campaign.seed is None:
         raise ValueError("random sampling requires a seed")
-    rng = Random(campaign.seed)
-    return [
-        {
-            name: rng.uniform(*bounds)
-            for name, bounds in campaign.parameter_bounds.items()
-        }
-        for _ in range(campaign.num_trials)
-    ]
+    rng = np.random.default_rng(campaign.seed)
+    lows = np.array([campaign.parameter_bounds[n].left for n in names])
+    highs = np.array([campaign.parameter_bounds[n].right for n in names])
+    samples = rng.uniform(lows, highs, size=(campaign.num_trials, len(names)))
+    return [dict(zip(names, row.tolist())) for row in samples]
 
 
 def write_parameters_csv(path: Path | str, trials: list[Trial]) -> None:
