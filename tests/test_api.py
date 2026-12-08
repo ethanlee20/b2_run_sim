@@ -6,11 +6,9 @@ from pathlib import Path
 
 import yaml
 
-from b2_run_sim import workflow
-from b2_run_sim.campaign import CampaignConfig
-from b2_run_sim.config import FilePaths, load_trial_metadata
-from b2_run_sim.setup import setup_from_campaign
-from b2_run_sim.status import refresh_run_status
+from b2_run_sim import plan, poll, report, setup, submit, validate
+from b2_run_sim.layout import refresh_status, setup_campaign
+from b2_run_sim.model import Campaign, FilePaths, load_trial
 from b2_run_sim.submit import write_job_wrapper
 
 
@@ -47,50 +45,45 @@ keep_sim: true
     return campaign
 
 
-class WorkflowTests(unittest.TestCase):
+class ApiTests(unittest.TestCase):
     def test_validate_plan_setup_submit_dry_run(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            campaign = _write_minimal_campaign(root)
+            campaign = _write_minimal_campaign(Path(tmp))
 
-            validated = workflow.validate(campaign)
+            validated = validate(campaign)
             self.assertTrue(validated["ok"], validated)
 
-            planned = workflow.plan(campaign)
+            planned = plan(campaign)
             self.assertTrue(planned["ok"], planned)
             self.assertEqual(planned["jobs_total"], 4)
-            self.assertEqual(planned["num_trials"], 2)
 
-            setup = workflow.setup(campaign)
-            self.assertTrue(setup["ok"], setup)
-            run_dir = Path(setup["run_dir"])
-            self.assertTrue((run_dir / "metadata.json").is_file())
+            created = setup(campaign)
+            self.assertTrue(created["ok"], created)
+            run_dir = Path(created["run_dir"])
+            self.assertTrue((run_dir / "campaign.yaml").is_file())
+            self.assertFalse((run_dir / "metadata.json").exists())
             self.assertTrue((run_dir / "status.json").is_file())
             self.assertTrue((run_dir / "parameters.csv").is_file())
 
-            # Idempotent reuse
-            setup2 = workflow.setup(campaign, exist_ok=True)
-            self.assertTrue(setup2["ok"], setup2)
+            again = setup(campaign, exist_ok=True)
+            self.assertTrue(again["ok"], again)
 
-            submitted = workflow.submit(campaign, dry_run=True, verbose=False)
+            submitted = submit(campaign, dry_run=True, verbose=False)
             self.assertTrue(submitted["ok"], submitted)
             self.assertEqual(submitted["planned_jobs"], 4)
             self.assertEqual(submitted["submitted_jobs"], 0)
 
-            status = workflow.poll(run_dir)
-            self.assertEqual(status["status"]["state"], "ready")
-
-            report = workflow.report(run_dir)
-            self.assertEqual(report["failed_jobs"], [])
+            self.assertEqual(poll(run_dir)["status"]["state"], "ready")
+            self.assertEqual(report(run_dir)["failed_jobs"], [])
 
     def test_seeded_random_is_reproducible(self):
         with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
             c1 = _write_minimal_campaign(Path(tmp1))
             c2 = _write_minimal_campaign(Path(tmp2))
-            r1 = workflow.setup(c1)["run_dir"]
-            r2 = workflow.setup(c2)["run_dir"]
-            t1 = load_trial_metadata(Path(r1) / "0")
-            t2 = load_trial_metadata(Path(r2) / "0")
+            r1 = Path(setup(c1)["run_dir"])
+            r2 = Path(setup(c2)["run_dir"])
+            t1 = load_trial(r1 / "0")
+            t2 = load_trial(r2 / "0")
             self.assertEqual(t1.parameter_values, t2.parameter_values)
             self.assertEqual(t1.jobs[0].seed, t2.jobs[0].seed)
 
@@ -98,22 +91,20 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             campaign_path = _write_minimal_campaign(root)
-            campaign = CampaignConfig.from_dict(
+            campaign = Campaign.from_dict(
                 yaml.safe_load(campaign_path.read_text(encoding="utf-8")),
                 source_path=str(campaign_path),
             )
-            run_dir = setup_from_campaign(campaign)
+            run_dir = setup_campaign(campaign)
             trial_dir = run_dir / "0"
             paths = FilePaths(trial_dir)
 
-            # Mark subtrial 0 complete via recon + exit 0
             paths.recon(0).write_bytes(b"root")
             paths.exit_code(0).write_text("0\n", encoding="utf-8")
-            # Mark subtrial 1 failed
             paths.exit_code(1).write_text("7\n", encoding="utf-8")
 
-            status = refresh_run_status(run_dir)
-            trial = load_trial_metadata(trial_dir)
+            status = refresh_status(run_dir)
+            trial = load_trial(trial_dir)
             self.assertEqual(trial.jobs[0].state, "complete")
             self.assertEqual(trial.jobs[1].state, "failed")
             self.assertEqual(status.jobs_complete, 1)
@@ -136,8 +127,8 @@ class WorkflowTests(unittest.TestCase):
                 seed=99,
             )
             text = wrapper.read_text(encoding="utf-8")
-            self.assertIn("basf2 \"/sim.py\"", text)
-            self.assertIn("basf2 \"/recon.py\"", text)
+            self.assertIn('basf2 "/sim.py"', text)
+            self.assertIn('basf2 "/recon.py"', text)
             self.assertIn('rm -f "/sim.root"', text)
             self.assertIn("B2_RUN_SIM_SEED", text)
 
