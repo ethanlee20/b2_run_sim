@@ -55,6 +55,11 @@ class GridSampler:
 
 
 def sample(run_metadata: RunMetadata):
+    # TODO(major): Support richer sampling for ML datasets (Latin hypercube,
+    # discrete params, disjoint train/val point sets) and write a flat
+    # parameter manifest (e.g. CSV/Parquet) beside ROOT outputs.
+    # TODO(major): Always seed RandomSampler from RunMetadata (and persist that
+    # seed) so random campaigns are reproducible.
     sampler_cls = GridSampler if run_metadata.sampling_type == "grid" else RandomSampler
     sampler = sampler_cls(run_metadata.parameter_bounds)
     out = (
@@ -103,6 +108,8 @@ def setup_run_dir(
     run_metadata: RunMetadata,
     parent_dir: Path | str,
 ) -> None:
+    # TODO(major): Make layout idempotent (or fail clearly if the run exists)
+    # and keep directory setup separate from job submission / resume.
     split = run_metadata.split
     dir_ = run_dir_path(split, parent_dir)
     dir_.mkdir(parents=True)

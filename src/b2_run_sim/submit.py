@@ -4,6 +4,10 @@ from time import sleep
 
 from .config import TrialMetadata, load_metadata_from_dir, FilePaths
 
+# TODO(major): Abstract batch submission behind a Submitter interface
+# (LSF bsub today; later local process pool, HTCondor / gbasf2) so campaigns
+# are not tied to IBM Spectrum LSF shell strings.
+
 
 def read_dec_file(path: Path | str) -> str:
     with open(path, "r", encoding="utf-8") as dec_file:
@@ -80,6 +84,10 @@ def make_bsub_command(
     log_file_path: Path | str,
     queue: str,
 ):
+    # TODO(major): Prefer LSF array jobs / one wrapper script per trial over
+    # chained `sim && recon && rm` shell strings; capture and persist job IDs.
+    # TODO(major): Make sim-file deletion optional (keep for debugging) and use
+    # per-subtrial logs (or bsub -o) instead of one shared `&>>` log file.
     sim_command = make_sim_command_string(
         num_events=num_events,
         steer_file_path=sim_steer_file_path,
@@ -129,6 +137,8 @@ def submit_job(
 
 
 def trial_dir_is_incomplete(dir_path: Path | str) -> bool:
+    # TODO(major): Do not treat recon_*.root existence as success. Track batch
+    # job IDs / exit status and validate outputs (and logs) before skipping work.
     try:
         trial_metadata = load_metadata_from_dir(TrialMetadata, dir_path)
     except FileNotFoundError:
@@ -168,6 +178,12 @@ def submit_jobs(
 
     Rerunning will skip trials deemed complete.
     """
+    # TODO(major): Harden the steering-file contract (shared argparse/schema
+    # instead of positional argv) and validate every decay-template `{param}`
+    # is bound before submitting.
+    # TODO(major): Replace sleep-based throttling with backend-aware submit
+    # limits, plus explicit status / retry-failed / dry-run entry points
+    # (CLI or API) separate from directory layout.
 
     submitted_job_count = 0
 
