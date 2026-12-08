@@ -17,6 +17,13 @@ dependencies = [
   "pydantic>=2.0",
   "numpy>=1.26",
 ]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "flake8>=7.0",
+  "flake8-bugbear>=24.0",
+]
 classifiers = [
   "Programming Language :: Python :: 3",
   "Operating System :: OS Independent",

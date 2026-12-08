@@ -4,6 +4,7 @@
 # based off of Alexei's steering file
 
 
+import os
 import sys
 
 import basf2 as b2
@@ -13,6 +14,12 @@ import glob as glob
 dec_file_path = sys.argv[1]
 out_file_path = sys.argv[2]
 num_events = int(sys.argv[3])
+
+seed = os.environ.get("B2_RUN_SIM_SEED")
+if seed is not None:
+    b2.set_random_seed(int(seed))
+
+globaltag = os.environ.get("B2_RUN_SIM_GLOBALTAG", "mc_production_MC15ri_a")
 
 print("\n-- Simulation Configuration --")
 print(f"Decay file: {dec_file_path}")
@@ -30,7 +37,7 @@ bg_local = glob.glob(
 )
 
 # set database conditions (in addition to default)
-b2.conditions.prepend_globaltag("mc_production_MC15ri_a")
+b2.conditions.prepend_globaltag(globaltag)
 
 print("Create path")
 main = b2.Path()

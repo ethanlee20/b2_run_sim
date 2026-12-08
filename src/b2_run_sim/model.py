@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import re
-from math import prod
+from math import isfinite, prod
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .util import file_sha256
+from .util import atomic_write_text, file_sha256
 
 JobState = Literal[
     "ready",
@@ -43,6 +43,16 @@ class Interval(BaseModel):
             return {"left": value[0], "right": value[1]}
         return value
 
+    @model_validator(mode="after")
+    def _check_bounds(self) -> "Interval":
+        if not (isfinite(self.left) and isfinite(self.right)):
+            raise ValueError("interval bounds must be finite numbers")
+        if self.left > self.right:
+            raise ValueError(
+                f"interval left ({self.left}) must be <= right ({self.right})"
+            )
+        return self
+
     def __iter__(self):
         yield self.left
         yield self.right
@@ -64,17 +74,25 @@ class Filenames(BaseModel):
     def log(self, subtrial: int) -> str:
         return f"log_{subtrial}.log"
 
+    def lsf_log(self, subtrial: int) -> str:
+        return f"log_{subtrial}.lsf.out"
+
     def wrapper(self, subtrial: int) -> str:
         return f"job_{subtrial}.sh"
+
+    def started(self, subtrial: int) -> str:
+        return f"started_{subtrial}.txt"
 
     def exit_code(self, subtrial: int) -> str:
         return f"exit_{subtrial}.txt"
 
 
 class FilePaths:
+    _names = Filenames()
+
     def __init__(self, dir_: Path | str):
         self.dir_ = Path(dir_)
-        names = Filenames()
+        names = self._names
         self.status = self.dir_ / names.status
         self.parameters = self.dir_ / names.parameters
         self.decay = self.dir_ / names.decay
@@ -82,19 +100,25 @@ class FilePaths:
         self.metadata = self.dir_ / names.trial_metadata
 
     def recon(self, subtrial: int) -> Path:
-        return self.dir_ / Filenames().recon(subtrial)
+        return self.dir_ / self._names.recon(subtrial)
 
     def sim(self, subtrial: int) -> Path:
-        return self.dir_ / Filenames().sim(subtrial)
+        return self.dir_ / self._names.sim(subtrial)
 
     def log(self, subtrial: int) -> Path:
-        return self.dir_ / Filenames().log(subtrial)
+        return self.dir_ / self._names.log(subtrial)
+
+    def lsf_log(self, subtrial: int) -> Path:
+        return self.dir_ / self._names.lsf_log(subtrial)
 
     def wrapper(self, subtrial: int) -> Path:
-        return self.dir_ / Filenames().wrapper(subtrial)
+        return self.dir_ / self._names.wrapper(subtrial)
+
+    def started(self, subtrial: int) -> Path:
+        return self.dir_ / self._names.started(subtrial)
 
     def exit_code(self, subtrial: int) -> Path:
-        return self.dir_ / Filenames().exit_code(subtrial)
+        return self.dir_ / self._names.exit_code(subtrial)
 
 
 class JobRecord(BaseModel):
@@ -177,6 +201,7 @@ class Campaign(BaseModel):
     queue: str = "l"
     keep_sim: bool = False
     max_jobs: int | None = 500
+    max_retries: int | None = None
     basf2_release: str | None = None
     globaltag: str | None = None
     background_overlay: str | None = None
@@ -278,13 +303,19 @@ class Campaign(BaseModel):
             self.seed,
             bounds,
             grid,
+            self.decay_template_hash,
+            self.sim_steer_hash,
+            self.recon_steer_hash,
         )
 
     def with_provenance(self) -> "Campaign":
-        self.decay_template_hash = file_sha256(self.template_dec_path)
-        self.sim_steer_hash = file_sha256(self.sim_steer_path)
-        self.recon_steer_hash = file_sha256(self.recon_steer_path)
-        return self
+        return self.model_copy(
+            update={
+                "decay_template_hash": file_sha256(self.template_dec_path),
+                "sim_steer_hash": file_sha256(self.sim_steer_path),
+                "recon_steer_hash": file_sha256(self.recon_steer_path),
+            }
+        )
 
     def to_yaml_dict(self, *, absolute_paths: bool = False) -> dict:
         data = self.model_dump()
@@ -344,8 +375,9 @@ def make_trials(
 
 
 def save_trial(trial: Trial, dir_path: Path | str) -> None:
-    FilePaths(dir_path).metadata.write_text(
-        trial.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    atomic_write_text(
+        FilePaths(dir_path).metadata,
+        trial.model_dump_json(indent=2) + "\n",
     )
 
 
@@ -356,8 +388,9 @@ def load_trial(dir_path: Path | str) -> Trial:
 
 
 def save_status(status: RunStatus, dir_path: Path | str) -> None:
-    FilePaths(dir_path).status.write_text(
-        status.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    atomic_write_text(
+        FilePaths(dir_path).status,
+        status.model_dump_json(indent=2) + "\n",
     )
 
 

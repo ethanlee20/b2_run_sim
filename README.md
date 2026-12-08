@@ -26,18 +26,19 @@ pip install -e .
 b2-run-sim validate campaign.yaml
 b2-run-sim plan campaign.yaml
 b2-run-sim setup campaign.yaml
-b2-run-sim submit campaign.yaml                 # dry-run (default)
+b2-run-sim submit campaign.yaml                         # dry-run (default)
+b2-run-sim submit campaign.yaml --limit 1 --no-dry-run --yes  # smoke test
 b2-run-sim submit campaign.yaml --no-dry-run --yes
 b2-run-sim poll --campaign campaign.yaml
-b2-run-sim report --campaign campaign.yaml
+b2-run-sim report --campaign campaign.yaml              # includes log tails
 b2-run-sim submit campaign.yaml --failed --no-dry-run --yes
 ```
 
-Every command prints JSON (non-zero exit on failure).
+Every command prints pure JSON on stdout (progress lines go to stderr) and exits non-zero on failure. `poll` and `report` query `bjobs` for active LSF job IDs when available (disable with `--no-bjobs`).
 
 ## Campaign YAML
 
-See `examples/btokstll/campaign_*.yaml`. One `Campaign` model is both the input YAML and the run-dir snapshot (`campaign.yaml` with absolute paths + hashes). There is no separate run-metadata type.
+See `examples/btokstll/campaign_*.yaml`. One `Campaign` model is both the input YAML and the run-dir snapshot (`campaign.yaml` with absolute paths + hashes). There is no separate run-metadata type. Optional guardrails and provenance fields include `max_jobs`, `max_retries`, `basf2_release`, `globaltag`, and `background_overlay`.
 
 ## Steering contract
 
@@ -46,7 +47,7 @@ basf2 sim_steer.py <decay> <output> <n_events>
 basf2 recon_steer.py <sim_file> <output>
 ```
 
-Decay templates use `{parameter_name}` placeholders.
+Decay templates use `{parameter_name}` placeholders. Wrappers export `B2_RUN_SIM_SEED` (and `B2_RUN_SIM_GLOBALTAG`, `B2_RUN_SIM_BG_OVERLAY`, `B2_RUN_SIM_RELEASE` when configured).
 
 ## Library API
 
