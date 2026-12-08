@@ -4,16 +4,20 @@ build-backend = "hatchling.build"
 
 [project]
 name = "b2_run_sim"
-version = "0.0.3"
+version = "0.1.0"
 authors = [
   { name="Ethan Lee", email="elee20@hawaii.edu" },
 ]
-description = "Simulation helper for basf2."
+description = "Deterministic Belle II (basf2) campaign executor for LSF."
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.11"
+dependencies = [
+  "PyYAML>=6.0",
+  "click>=8.1",
+]
 classifiers = [
-    "Programming Language :: Python :: 3",
-    "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Operating System :: OS Independent",
 ]
 license = "MIT"
 license-files = ["LICEN[CS]E*"]
@@ -21,3 +25,6 @@ license-files = ["LICEN[CS]E*"]
 [project.urls]
 Homepage = "https://github.com/ethanlee20/b2_run_sim"
 Issues = "https://github.com/ethanlee20/b2_run_sim/issues"
+
+[project.scripts]
+b2-run-sim = "b2_run_sim.cli:main"

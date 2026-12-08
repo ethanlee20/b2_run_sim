@@ -1,13 +1,34 @@
-# TODO(major): Keep this package a deterministic executor for humans and LLM
-# agents—no model calls here. Agents plan parameters and invoke tools; this
-# library validates, sets up, submits, polls, and reports.
-# TODO(major): Expose a campaign-config + CLI (or thin tool/MCP API) with
-# structured JSON status and clear exit codes. Prefer verbs that match an
-# autonomous loop: validate → plan (dry-run) → setup → submit → poll → report
-# / retry-failed. Optional submitter-only deps (e.g. PyYAML, click/typer) are
-# fine; keep basf2 steering scripts free of extra pip requirements.
+"""Deterministic Belle II campaign executor for humans and LLM agents."""
 
 from .util import Interval
-from .config import RunMetadata
-from .setup import RandomSampler, GridSampler, setup_run_dir
-from .submit import submit_jobs
+from .config import JobRecord, RunMetadata, RunStatus, TrialMetadata
+from .campaign import CampaignConfig, load_campaign, validate_campaign
+from .setup import (
+    GridSampler,
+    RandomSampler,
+    setup_from_campaign,
+    setup_run_dir,
+)
+from .submit import submit_from_campaign, submit_jobs
+from .status import refresh_run_status, report_run
+from . import workflow
+
+__all__ = [
+    "Interval",
+    "JobRecord",
+    "RunMetadata",
+    "RunStatus",
+    "TrialMetadata",
+    "CampaignConfig",
+    "load_campaign",
+    "validate_campaign",
+    "GridSampler",
+    "RandomSampler",
+    "setup_from_campaign",
+    "setup_run_dir",
+    "submit_from_campaign",
+    "submit_jobs",
+    "refresh_run_status",
+    "report_run",
+    "workflow",
+]
