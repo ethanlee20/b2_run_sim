@@ -1,5 +1,10 @@
-__pycache__
+__pycache__/
+*.py[cod]
 .env
 .DS_Store
 dist/
-examples/btokstll/data
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+examples/btokstll/data/
