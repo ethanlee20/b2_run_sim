@@ -5,8 +5,8 @@ from time import sleep
 from .config import TrialMetadata, load_metadata_from_dir, FilePaths
 
 # TODO(major): Abstract batch submission behind a Submitter interface
-# (LSF bsub today; later local process pool, HTCondor / gbasf2) so campaigns
-# are not tied to IBM Spectrum LSF shell strings.
+# (LSF bsub today; later local process pool / other backends). Keep this on
+# the submitter Python—workers only need basf2 + readable shared paths.
 
 
 def read_dec_file(path: Path | str) -> str:
@@ -85,9 +85,11 @@ def make_bsub_command(
     queue: str,
 ):
     # TODO(major): Prefer LSF array jobs / one wrapper script per trial over
-    # chained `sim && recon && rm` shell strings; capture and persist job IDs.
+    # chained `sim && recon && rm` shell strings; capture and persist job IDs
+    # into the run/trial ledger for agent poll/retry.
     # TODO(major): Make sim-file deletion optional (keep for debugging) and use
-    # per-subtrial logs (or bsub -o) instead of one shared `&>>` log file.
+    # per-subtrial logs (or bsub -o) so agents can fetch a single failing job's
+    # log without interleaved shared-file noise.
     sim_command = make_sim_command_string(
         num_events=num_events,
         steer_file_path=sim_steer_file_path,
@@ -137,8 +139,9 @@ def submit_job(
 
 
 def trial_dir_is_incomplete(dir_path: Path | str) -> bool:
-    # TODO(major): Do not treat recon_*.root existence as success. Track batch
-    # job IDs / exit status and validate outputs (and logs) before skipping work.
+    # TODO(major): Do not treat recon_*.root existence as success. Drive
+    # complete/failed/running from the job ledger + validated outputs so an
+    # autonomous loop can poll and retry without guessing.
     try:
         trial_metadata = load_metadata_from_dir(TrialMetadata, dir_path)
     except FileNotFoundError:
@@ -179,11 +182,13 @@ def submit_jobs(
     Rerunning will skip trials deemed complete.
     """
     # TODO(major): Harden the steering-file contract (shared argparse/schema
-    # instead of positional argv) and validate every decay-template `{param}`
-    # is bound before submitting.
-    # TODO(major): Replace sleep-based throttling with backend-aware submit
-    # limits, plus explicit status / retry-failed / dry-run entry points
-    # (CLI or API) separate from directory layout.
+    # instead of positional argv). Validate campaign config and every decay
+    # `{param}` in a dedicated validate/plan step before any side effects.
+    # Keep steers runnable under basf2 with no extra pip deps.
+    # TODO(major): Split submit from layout; replace sleep-based throttling
+    # with backend-aware limits and agent guardrails (max jobs/events/disk,
+    # dry-run by default, explicit --yes for submit). Emit structured status
+    # for poll / retry-failed rather than print-only progress.
 
     submitted_job_count = 0
 

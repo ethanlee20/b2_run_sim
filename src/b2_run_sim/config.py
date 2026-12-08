@@ -12,6 +12,10 @@ from .util import (
 
 @dataclass
 class Filenames:
+    # TODO(major): Add a run-level machine-readable ledger/status artifact
+    # (e.g. status.json) with states ready|submitted|running|failed|complete,
+    # job IDs, log paths, and retry counts—for agents to poll without scraping
+    # directories or LSF text.
     metadata: Path | str = "metadata.json"
     decay: Path | str = "decay.dec"
     log: Path | str = "log.log"
@@ -63,8 +67,9 @@ class TrialMetadata:
     num_events: int
     num_subtrials: int
     parameter_values: dict[str, float]
-    # TODO(major): Persist per-subtrial EvtGen/basf2 seeds and batch job status
-    # so retries and cross-machine comparisons are reproducible and auditable.
+    # TODO(major): Persist per-subtrial EvtGen/basf2 seeds plus a job ledger
+    # (batch job IDs, exit status, retries, log paths) so autonomous poll/retry
+    # loops and cross-machine comparisons are reproducible and auditable.
 
     @property
     def num_events_per_subtrial(self) -> int:
@@ -81,9 +86,10 @@ class RunMetadata:
     parameter_bounds: dict[str, Interval]
     sampling_type: str
     parameter_grid_counts: None | dict[str, int] = None
-    # TODO(major): Snapshot full run provenance for reproducibility: RNG seed,
-    # decay-template / steering-file hashes, basf2 release, globaltag, and
-    # background-overlay set (not just parameter bounds and sampling type).
+    # TODO(major): Snapshot full run provenance for agent-safe retries: RNG
+    # seed, decay-template / steering-file hashes, basf2 release, globaltag,
+    # and background-overlay set. Treat a YAML/TOML campaign file as the
+    # source of truth that both humans and agents read/write.
 
     def __post_init__(self):
         if self.sampling_type not in ("grid", "random"):
