@@ -63,6 +63,8 @@ class TrialMetadata:
     num_events: int
     num_subtrials: int
     parameter_values: dict[str, float]
+    # TODO(major): Persist per-subtrial EvtGen/basf2 seeds and batch job status
+    # so retries and cross-machine comparisons are reproducible and auditable.
 
     @property
     def num_events_per_subtrial(self) -> int:
@@ -79,6 +81,9 @@ class RunMetadata:
     parameter_bounds: dict[str, Interval]
     sampling_type: str
     parameter_grid_counts: None | dict[str, int] = None
+    # TODO(major): Snapshot full run provenance for reproducibility: RNG seed,
+    # decay-template / steering-file hashes, basf2 release, globaltag, and
+    # background-overlay set (not just parameter bounds and sampling type).
 
     def __post_init__(self):
         if self.sampling_type not in ("grid", "random"):
