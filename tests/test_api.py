@@ -91,9 +91,13 @@ class ApiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             campaign_path = _write_minimal_campaign(root)
-            campaign = Campaign.from_dict(
-                yaml.safe_load(campaign_path.read_text(encoding="utf-8")),
-                source_path=str(campaign_path),
+            campaign = Campaign.model_validate(
+                {
+                    **yaml.safe_load(
+                        campaign_path.read_text(encoding="utf-8")
+                    ),
+                    "source_path": str(campaign_path),
+                }
             )
             run_dir = setup_campaign(campaign)
             trial_dir = run_dir / "0"

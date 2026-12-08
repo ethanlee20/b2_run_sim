@@ -10,8 +10,7 @@ from .api import (
     submit,
     validate,
 )
-from .model import Campaign, JobRecord, RunStatus, Trial
-from .util import Interval
+from .model import Campaign, Interval, JobRecord, RunStatus, Trial
 
 __all__ = [
     "Campaign",

@@ -260,5 +260,5 @@ def submit_campaign(
         "planned_jobs": len(planned),
         "submitted_jobs": 0 if dry_run else submitted,
         "jobs": results,
-        "status": status.__dict__,
+        "status": status.model_dump(),
     }

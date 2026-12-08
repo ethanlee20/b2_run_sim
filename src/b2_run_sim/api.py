@@ -114,7 +114,7 @@ def setup(campaign_path: Path | str, *, exist_ok: bool = False) -> dict:
         }
     run_dir = setup_campaign(campaign, exist_ok=exist_ok)
     status = refresh_status(run_dir)
-    return {"ok": True, "run_dir": str(run_dir), "status": status.__dict__}
+    return {"ok": True, "run_dir": str(run_dir), "status": status.model_dump()}
 
 
 def submit(
@@ -151,7 +151,7 @@ def submit(
 
 
 def poll(run_dir: Path | str) -> dict:
-    return {"ok": True, "status": refresh_status(run_dir).__dict__}
+    return {"ok": True, "status": refresh_status(run_dir).model_dump()}
 
 
 def report(run_dir: Path | str) -> dict:
