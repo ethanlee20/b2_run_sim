@@ -310,9 +310,6 @@ class Campaign(BaseModel):
     keep_sim: bool = False
     max_jobs: PositiveInt | None = 500
     max_retries: NonNegativeInt | None = None
-    basf2_release: str | None = None
-    globaltag: str | None = None
-    background_overlay: str | None = None
     decay_template_hash: str | None = None
     sim_steer_hash: str | None = None
     recon_steer_hash: str | None = None

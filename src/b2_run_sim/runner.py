@@ -44,13 +44,11 @@ def write_wrapper(
     i = job.subtrial
     wrapper = paths.wrapper(i)
 
-    env_vars = (
-        ("B2_RUN_SIM_SEED", None if job.seed is None else str(job.seed)),
-        ("B2_RUN_SIM_RELEASE", campaign.basf2_release),
-        ("B2_RUN_SIM_GLOBALTAG", campaign.globaltag),
-        ("B2_RUN_SIM_BG_OVERLAY", campaign.background_overlay),
+    exports = (
+        []
+        if job.seed is None
+        else [f"export B2_RUN_SIM_SEED={q(str(job.seed))}"]
     )
-    exports = [f"export {k}={q(v)}" for k, v in env_vars if v is not None]
     keep_line = "true" if campaign.keep_sim else 'rm -f "$SIM_OUT"'
 
     lines = [

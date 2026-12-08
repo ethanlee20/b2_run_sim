@@ -66,9 +66,6 @@ queue: l
 keep_sim: false              # delete sim_<i>.root after recon succeeds
 max_jobs: 500                # null disables
 max_retries: null            # skip failed jobs once retries >= max_retries
-basf2_release: null          # exported as B2_RUN_SIM_RELEASE
-globaltag: null              # exported as B2_RUN_SIM_GLOBALTAG
-background_overlay: null     # exported as B2_RUN_SIM_BG_OVERLAY
 ```
 
 `setup` freezes a resolved `campaign.yaml` (with absolute paths and SHA-256 hashes of `template_dec`, `sim_steer`, and `recon_steer`) inside `<parent_dir>/<split>/`. Re-running `setup --exist-ok` fails if the config or hashed files changed.
@@ -82,7 +79,7 @@ basf2 <sim_steer> <decay_file> <sim_output> <num_events>
 basf2 <recon_steer> <sim_output> <recon_output>
 ```
 
-When configured, wrappers export `B2_RUN_SIM_SEED` (`seed + trial * num_subtrials_per_trial + subtrial`), `B2_RUN_SIM_RELEASE`, `B2_RUN_SIM_GLOBALTAG`, and `B2_RUN_SIM_BG_OVERLAY`. See [`examples/btokstll/steer_sim.py`](examples/btokstll/steer_sim.py).
+When `seed` is set, wrappers export `B2_RUN_SIM_SEED` (`seed + trial * num_subtrials_per_trial + subtrial`). See [`examples/btokstll/steer_sim.py`](examples/btokstll/steer_sim.py).
 
 ## Outputs & Job States
 

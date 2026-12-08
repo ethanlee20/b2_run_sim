@@ -19,8 +19,6 @@ seed = os.environ.get("B2_RUN_SIM_SEED")
 if seed is not None:
     b2.set_random_seed(int(seed))
 
-globaltag = os.environ.get("B2_RUN_SIM_GLOBALTAG", "mc_production_MC15ri_a")
-
 print("\n-- Simulation Configuration --")
 print(f"Decay file: {dec_file_path}")
 print(f"Output file: {out_file_path}")
@@ -37,7 +35,7 @@ bg_local = glob.glob(
 )
 
 # set database conditions (in addition to default)
-b2.conditions.prepend_globaltag(globaltag)
+b2.conditions.prepend_globaltag("mc_production_MC15ri_a")
 
 print("Create path")
 main = b2.Path()

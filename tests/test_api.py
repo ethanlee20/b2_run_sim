@@ -239,7 +239,6 @@ def test_wrapper_script_quoting_and_env_vars(tmp_path: Path):
         {
             "sim_steer": str(sim),
             "keep_sim": False,
-            "globaltag": "mc_tag",
         },
     )
     run_dir = Path(setup(campaign_path)["run_dir"])
@@ -251,7 +250,6 @@ def test_wrapper_script_quoting_and_env_vars(tmp_path: Path):
     text = wrapper.read_text(encoding="utf-8")
     assert f"'{sim}'" in text
     assert "B2_RUN_SIM_SEED=7" in text
-    assert "B2_RUN_SIM_GLOBALTAG=mc_tag" in text
     assert 'rm -f "$SIM_OUT"' in text
     assert "STARTED_FILE=" in text
 
