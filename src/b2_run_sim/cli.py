@@ -1,13 +1,14 @@
-from __future__ import annotations
-
 import json
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+from typing import Annotated
 
-import click
+import typer
 import yaml
 from pydantic import ValidationError
 
 from . import api
+from .model import Backend, format_error
 
 try:
     __version__ = version("b2_run_sim")
@@ -24,172 +25,118 @@ _CLI_ERRORS = (
     yaml.YAMLError,
 )
 
+CampaignArg = Annotated[Path, typer.Argument(exists=True, dir_okay=False)]
+CampaignOpt = Annotated[Path | None, typer.Option(exists=True, dir_okay=False)]
 
-def _emit(payload: dict, *, exit_code: int = 0) -> None:
-    click.echo(json.dumps(payload, indent=2, sort_keys=True))
-    raise SystemExit(exit_code)
+app = typer.Typer(
+    add_completion=False,
+    pretty_exceptions_enable=False,
+    rich_markup_mode=None,
+    help="Deterministic Belle II campaign executor for humans and agents.",
+)
 
 
-def _fail_if_needed(payload: dict) -> None:
-    if payload.get("ok") is False:
-        _emit(payload, exit_code=1)
-    _emit(payload, exit_code=0)
+def _emit(payload: dict, *, code: int = 0) -> None:
+    typer.echo(json.dumps(payload, indent=2, sort_keys=True))
+    raise typer.Exit(code=code)
 
 
-def _call(fn, *args, **kwargs) -> dict:
+def _run(fn, *args, **kwargs) -> None:
     try:
-        return fn(*args, **kwargs)
+        payload = fn(*args, **kwargs)
     except _CLI_ERRORS as exc:
-        _emit({"ok": False, "issues": api.format_error(exc)}, exit_code=1)
-        raise AssertionError("unreachable")  # pragma: no cover
+        _emit({"ok": False, "issues": format_error(exc)}, code=1)
+    _emit(payload, code=0 if payload.get("ok", True) else 1)
 
 
-@click.group()
-@click.version_option(version=__version__)
-def main() -> None:
-    """Deterministic Belle II campaign executor for humans and agents."""
+def _version_cb(show: bool) -> None:
+    if show:
+        typer.echo(f"b2-run-sim, version {__version__}")
+        raise typer.Exit()
 
 
-@main.command("validate")
-@click.argument("campaign", type=click.Path(exists=True, dir_okay=False))
-def validate_cmd(campaign: str) -> None:
+@app.callback()
+def _callback(
+    _: Annotated[
+        bool, typer.Option("--version", callback=_version_cb, is_eager=True)
+    ] = False,
+) -> None:
+    pass
+
+
+@app.command("validate")
+def validate_cmd(campaign: CampaignArg) -> None:
     """Validate a campaign YAML file."""
-    _fail_if_needed(_call(api.validate, campaign))
+    _run(api.validate, campaign)
 
 
-@main.command("plan")
-@click.argument("campaign", type=click.Path(exists=True, dir_okay=False))
-def plan_cmd(campaign: str) -> None:
+@app.command("plan")
+def plan_cmd(campaign: CampaignArg) -> None:
     """Show what a campaign would create (no side effects)."""
-    _fail_if_needed(_call(api.plan, campaign))
+    _run(api.plan, campaign)
 
 
-@main.command("setup")
-@click.argument("campaign", type=click.Path(exists=True, dir_okay=False))
-@click.option(
-    "--exist-ok/--no-exist-ok",
-    default=False,
-    help="Reuse an existing identical run directory.",
-)
-def setup_cmd(campaign: str, exist_ok: bool) -> None:
-    """Create run/trial directories, metadata, and parameter manifest."""
-    _fail_if_needed(_call(api.setup, campaign, exist_ok=exist_ok))
+@app.command("setup")
+def setup_cmd(campaign: CampaignArg, exist_ok: bool = False) -> None:
+    """Create run/trial directories, decay files, metadata, and manifest."""
+    _run(api.setup, campaign, exist_ok=exist_ok)
 
 
-@main.command("submit")
-@click.argument("campaign", type=click.Path(exists=True, dir_okay=False))
-@click.option(
-    "--dry-run/--no-dry-run",
-    default=True,
-    show_default=True,
-    help="Print planned bsub commands without submitting.",
-)
-@click.option(
-    "--yes",
-    is_flag=True,
-    help="Required together with --no-dry-run to submit.",
-)
-@click.option(
-    "--failed",
-    "only_failed",
-    is_flag=True,
-    help="Only re-queue failed jobs.",
-)
-@click.option(
-    "--backend",
-    type=click.Choice(["lsf", "local"]),
-    default="lsf",
-    show_default=True,
-)
-@click.option(
-    "--limit",
-    type=click.IntRange(min=1),
-    default=None,
-    help="Submit at most N actionable jobs (e.g. --limit 1 for a smoke test).",
-)
-@click.option("--quiet", is_flag=True, help="Suppress per-job stderr lines.")
+@app.command("submit")
 def submit_cmd(
-    campaign: str,
-    dry_run: bool,
-    yes: bool,
-    only_failed: bool,
-    backend: str,
-    limit: int | None,
-    quiet: bool,
+    campaign: CampaignArg,
+    dry_run: bool = True,
+    yes: bool = False,
+    failed: bool = False,
+    backend: Backend = "lsf",
+    limit: Annotated[int | None, typer.Option(min=1)] = None,
+    quiet: bool = False,
 ) -> None:
     """Submit ready/failed jobs (dry-run by default)."""
-    payload = _call(
+    _run(
         api.submit,
         campaign,
         dry_run=dry_run,
         yes=yes,
-        only_failed=only_failed,
+        only_failed=failed,
         backend=backend,
         limit=limit,
         verbose=not quiet,
     )
-    _fail_if_needed(payload)
 
 
-@main.command("poll")
-@click.option("--run-dir", type=click.Path(file_okay=False))
-@click.option(
-    "--campaign",
-    type=click.Path(exists=True, dir_okay=False),
-    help="Use the campaign's run directory.",
-)
-@click.option(
-    "--bjobs/--no-bjobs",
-    default=True,
-    show_default=True,
-    help="Query LSF bjobs for active numeric job IDs.",
-)
+@app.command("poll")
 def poll_cmd(
-    run_dir: str | None,
-    campaign: str | None,
-    bjobs: bool,
+    run_dir: Path | None = None,
+    campaign: CampaignOpt = None,
+    bjobs: bool = True,
 ) -> None:
     """Refresh job ledger and print aggregate status."""
-    resolved = _call(api.resolve_run_dir, run_dir, campaign)
-    _fail_if_needed(_call(api.poll, resolved, query_lsf=bjobs))
+    _run(
+        lambda: api.poll(
+            api.resolve_run_dir(run_dir, campaign), query_lsf=bjobs
+        )
+    )
 
 
-@main.command("report")
-@click.option("--run-dir", type=click.Path(file_okay=False))
-@click.option(
-    "--campaign",
-    type=click.Path(exists=True, dir_okay=False),
-)
-@click.option(
-    "--tail",
-    type=click.IntRange(min=0),
-    default=20,
-    show_default=True,
-    help="Number of trailing log lines to include per failed job.",
-)
-@click.option(
-    "--bjobs/--no-bjobs",
-    default=True,
-    show_default=True,
-    help="Query LSF bjobs for active numeric job IDs.",
-)
+@app.command("report")
 def report_cmd(
-    run_dir: str | None,
-    campaign: str | None,
-    tail: int,
-    bjobs: bool,
+    run_dir: Path | None = None,
+    campaign: CampaignOpt = None,
+    tail: Annotated[int, typer.Option(min=0)] = 20,
+    bjobs: bool = True,
 ) -> None:
     """Print status plus failed-job details."""
-    resolved = _call(api.resolve_run_dir, run_dir, campaign)
-    _fail_if_needed(
-        _call(
-            api.report,
-            resolved,
+    _run(
+        lambda: api.report(
+            api.resolve_run_dir(run_dir, campaign),
             log_tail_lines=tail,
             query_lsf=bjobs,
         )
     )
 
 
+main = app
+
 if __name__ == "__main__":
-    main(prog_name="b2-run-sim")
+    app(prog_name="b2-run-sim")

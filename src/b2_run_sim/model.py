@@ -1,55 +1,183 @@
 from __future__ import annotations
 
+import os
 import re
-from math import isfinite, prod
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import dataclass
+from hashlib import file_digest
+from math import prod
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    NonNegativeInt,
+    PositiveInt,
+    ValidationError,
+    model_validator,
+)
 
-from .util import atomic_write_text, file_sha256
-
-JobState = Literal[
-    "ready",
-    "submitted",
-    "running",
-    "failed",
-    "complete",
-]
+JOB_STATES = ("ready", "submitted", "running", "failed", "complete")
+JobState = Literal["ready", "submitted", "running", "failed", "complete"]
 SamplingType = Literal["grid", "random"]
+Backend = Literal["lsf", "local"]
 
 PARAM_PATTERN = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
-def _divides(total: int, parts: int, label: str) -> int:
-    if parts <= 0 or total % parts != 0:
-        raise ValueError(f"{label}: {total} not divisible by {parts}")
-    return total // parts
+def file_sha256(path: Path | str) -> str:
+    with open(path, "rb") as f:
+        return file_digest(f, "sha256").hexdigest()
+
+
+def atomic_write(path: Path | str, text: str) -> None:
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def tail_lines(
+    path: Path | str,
+    max_lines: int = 20,
+    *,
+    max_bytes: int = 65536,
+) -> list[str]:
+    if max_lines <= 0:
+        return []
+    path = Path(path)
+    if not path.is_file():
+        return []
+    size = path.stat().st_size
+    if size == 0:
+        return []
+    with open(path, "rb") as f:
+        if size > max_bytes:
+            f.seek(size - max_bytes)
+        data = f.read()
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if size > max_bytes and len(lines) > 1:
+        lines = lines[1:]
+    return lines[-max_lines:]
+
+
+def format_error(exc: Exception) -> list[str]:
+    if isinstance(exc, ValidationError):
+        issues = []
+        for err in exc.errors():
+            loc = ".".join(str(p) for p in err.get("loc", ()))
+            msg = err.get("msg", str(err))
+            issues.append(f"{loc}: {msg}" if loc else msg)
+        return issues or [str(exc)]
+    return [str(exc)]
+
+
+def decay_template_parameters(text: str) -> set[str]:
+    return set(PARAM_PATTERN.findall(text))
+
+
+def format_decay(template: str, params: dict[str, float]) -> str:
+    expected = decay_template_parameters(template)
+    extra = set(params) - expected
+    missing = expected - set(params)
+    if extra:
+        raise ValueError(f"Unused decay parameters: {sorted(extra)}")
+    if missing:
+        raise ValueError(f"Missing decay parameters: {sorted(missing)}")
+    return PARAM_PATTERN.sub(lambda m: str(params[m.group(1)]), template)
+
+
+@dataclass(frozen=True)
+class TrialPaths:
+    root: Path
+
+    @property
+    def decay(self) -> Path:
+        return self.root / "decay.dec"
+
+    @property
+    def metadata(self) -> Path:
+        return self.root / "metadata.json"
+
+    def recon(self, i: int) -> Path:
+        return self.root / f"recon_{i}.root"
+
+    def sim(self, i: int) -> Path:
+        return self.root / f"sim_{i}.root"
+
+    def log(self, i: int) -> Path:
+        return self.root / f"log_{i}.log"
+
+    def lsf_log(self, i: int) -> Path:
+        return self.root / f"log_{i}.lsf.out"
+
+    def wrapper(self, i: int) -> Path:
+        return self.root / f"job_{i}.sh"
+
+    def started(self, i: int) -> Path:
+        return self.root / f"started_{i}.txt"
+
+    def exit_code(self, i: int) -> Path:
+        return self.root / f"exit_{i}.txt"
+
+
+@dataclass(frozen=True)
+class RunPaths:
+    root: Path
+
+    @property
+    def campaign(self) -> Path:
+        return self.root / "campaign.yaml"
+
+    @property
+    def template(self) -> Path:
+        return self.root / "template.dec"
+
+    @property
+    def parameters(self) -> Path:
+        return self.root / "parameters.csv"
+
+    @property
+    def status(self) -> Path:
+        return self.root / "status.json"
+
+    def trial(self, num: int) -> TrialPaths:
+        return TrialPaths(self.root / str(num))
+
+    def trial_dirs(self) -> list[Path]:
+        dirs = [
+            p for p in self.root.iterdir() if p.is_dir() and p.name.isdigit()
+        ]
+        return sorted(dirs, key=lambda p: int(p.name))
 
 
 class Interval(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    left: float
-    right: float
+    left: FiniteFloat
+    right: FiniteFloat
 
     @model_validator(mode="before")
     @classmethod
     def _coerce(cls, value: Any) -> Any:
-        if isinstance(value, cls):
-            return value
         if isinstance(value, (list, tuple)) and len(value) == 2:
             return {"left": value[0], "right": value[1]}
         return value
 
     @model_validator(mode="after")
-    def _check_bounds(self) -> "Interval":
-        if not (isfinite(self.left) and isfinite(self.right)):
-            raise ValueError("interval bounds must be finite numbers")
+    def _check_order(self) -> Interval:
         if self.left > self.right:
             raise ValueError(
-                f"interval left ({self.left}) must be <= right ({self.right})"
+                f"left ({self.left}) must be <= right ({self.right})"
             )
         return self
 
@@ -58,79 +186,16 @@ class Interval(BaseModel):
         yield self.right
 
 
-class Filenames(BaseModel):
-    status: str = "status.json"
-    parameters: str = "parameters.csv"
-    decay: str = "decay.dec"
-    campaign: str = "campaign.yaml"
-    trial_metadata: str = "metadata.json"
-
-    def recon(self, subtrial: int) -> str:
-        return f"recon_{subtrial}.root"
-
-    def sim(self, subtrial: int) -> str:
-        return f"sim_{subtrial}.root"
-
-    def log(self, subtrial: int) -> str:
-        return f"log_{subtrial}.log"
-
-    def lsf_log(self, subtrial: int) -> str:
-        return f"log_{subtrial}.lsf.out"
-
-    def wrapper(self, subtrial: int) -> str:
-        return f"job_{subtrial}.sh"
-
-    def started(self, subtrial: int) -> str:
-        return f"started_{subtrial}.txt"
-
-    def exit_code(self, subtrial: int) -> str:
-        return f"exit_{subtrial}.txt"
-
-
-class FilePaths:
-    _names = Filenames()
-
-    def __init__(self, dir_: Path | str):
-        self.dir_ = Path(dir_)
-        names = self._names
-        self.status = self.dir_ / names.status
-        self.parameters = self.dir_ / names.parameters
-        self.decay = self.dir_ / names.decay
-        self.campaign = self.dir_ / names.campaign
-        self.metadata = self.dir_ / names.trial_metadata
-
-    def recon(self, subtrial: int) -> Path:
-        return self.dir_ / self._names.recon(subtrial)
-
-    def sim(self, subtrial: int) -> Path:
-        return self.dir_ / self._names.sim(subtrial)
-
-    def log(self, subtrial: int) -> Path:
-        return self.dir_ / self._names.log(subtrial)
-
-    def lsf_log(self, subtrial: int) -> Path:
-        return self.dir_ / self._names.lsf_log(subtrial)
-
-    def wrapper(self, subtrial: int) -> Path:
-        return self.dir_ / self._names.wrapper(subtrial)
-
-    def started(self, subtrial: int) -> Path:
-        return self.dir_ / self._names.started(subtrial)
-
-    def exit_code(self, subtrial: int) -> Path:
-        return self.dir_ / self._names.exit_code(subtrial)
-
-
 class JobRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    subtrial: int
+    subtrial: NonNegativeInt
     state: JobState = "ready"
     job_id: str | None = None
     seed: int | None = None
     log_path: str | None = None
     wrapper_path: str | None = None
-    retries: int = 0
+    retries: NonNegativeInt = 0
     exit_code: int | None = None
     error: str | None = None
 
@@ -138,14 +203,16 @@ class JobRecord(BaseModel):
 class Trial(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    trial_num: int
-    num_events: int
-    num_subtrials: int
+    trial_num: NonNegativeInt
+    num_events: PositiveInt
+    num_subtrials: PositiveInt
     parameter_values: dict[str, float]
     jobs: list[JobRecord] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def _jobs_match_subtrials(self) -> "Trial":
+    def _validate_trial(self) -> Trial:
+        if self.num_events % self.num_subtrials != 0:
+            raise ValueError("num_events must be divisible by num_subtrials")
         if not self.jobs:
             self.jobs = [
                 JobRecord(subtrial=i) for i in range(self.num_subtrials)
@@ -155,10 +222,50 @@ class Trial(BaseModel):
         return self
 
     @property
-    def num_events_per_subtrial(self) -> int:
-        return _divides(
-            self.num_events, self.num_subtrials, "trial events/subtrials"
+    def events_per_subtrial(self) -> int:
+        return self.num_events // self.num_subtrials
+
+    @property
+    def state(self) -> JobState:
+        states = {j.state for j in self.jobs}
+        if states == {"complete"}:
+            return "complete"
+        for s in ("failed", "running", "submitted"):
+            if s in states:
+                return s  # type: ignore[return-value]
+        return "ready"
+
+    def save(self, trial_dir: Path | str) -> None:
+        atomic_write(
+            TrialPaths(Path(trial_dir)).metadata,
+            self.model_dump_json(indent=2) + "\n",
         )
+
+    @classmethod
+    def load(cls, trial_dir: Path | str) -> Trial:
+        path = TrialPaths(Path(trial_dir)).metadata
+        return cls.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+class StateCounts(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    total: NonNegativeInt = 0
+    ready: NonNegativeInt = 0
+    submitted: NonNegativeInt = 0
+    running: NonNegativeInt = 0
+    failed: NonNegativeInt = 0
+    complete: NonNegativeInt = 0
+
+    @classmethod
+    def from_states(
+        cls,
+        states: Iterable[JobState],
+        *,
+        total: int,
+    ) -> StateCounts:
+        counts = Counter(states)
+        return cls(total=total, **{s: counts[s] for s in JOB_STATES})
 
 
 class RunStatus(BaseModel):
@@ -166,19 +273,20 @@ class RunStatus(BaseModel):
 
     state: JobState
     run_dir: str
-    trials_total: int = 0
-    trials_complete: int = 0
-    trials_failed: int = 0
-    trials_running: int = 0
-    trials_submitted: int = 0
-    trials_ready: int = 0
-    jobs_total: int = 0
-    jobs_complete: int = 0
-    jobs_failed: int = 0
-    jobs_running: int = 0
-    jobs_submitted: int = 0
-    jobs_ready: int = 0
+    trials: StateCounts
+    jobs: StateCounts
     message: str | None = None
+
+    def save(self, run_dir: Path | str) -> None:
+        atomic_write(
+            RunPaths(Path(run_dir)).status,
+            self.model_dump_json(indent=2) + "\n",
+        )
+
+    @classmethod
+    def load(cls, run_dir: Path | str) -> RunStatus:
+        path = RunPaths(Path(run_dir)).status
+        return cls.model_validate_json(path.read_text(encoding="utf-8"))
 
 
 class Campaign(BaseModel):
@@ -191,17 +299,17 @@ class Campaign(BaseModel):
     sim_steer: str
     recon_steer: str
     template_dec: str
-    total_num_events: int
-    num_trials: int
-    num_subtrials_per_trial: int
+    total_num_events: PositiveInt
+    num_trials: PositiveInt
+    num_subtrials_per_trial: PositiveInt
     parameter_bounds: dict[str, Interval]
     sampling_type: SamplingType
-    parameter_grid_counts: dict[str, int] | None = None
+    parameter_grid_counts: dict[str, PositiveInt] | None = None
     seed: int | None = None
     queue: str = "l"
     keep_sim: bool = False
-    max_jobs: int | None = 500
-    max_retries: int | None = None
+    max_jobs: PositiveInt | None = 500
+    max_retries: NonNegativeInt | None = None
     basf2_release: str | None = None
     globaltag: str | None = None
     background_overlay: str | None = None
@@ -211,30 +319,57 @@ class Campaign(BaseModel):
     source_path: str | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
-    def _check_sampling(self) -> "Campaign":
-        if self.sampling_type == "grid" and self.parameter_grid_counts is None:
-            raise ValueError("grid sampling requires parameter_grid_counts")
+    def _validate_campaign(self) -> Campaign:
         if (
-            self.sampling_type != "grid"
-            and self.parameter_grid_counts is not None
+            not self.split
+            or self.split in (".", "..")
+            or Path(self.split).name != self.split
         ):
             raise ValueError(
-                "parameter_grid_counts only valid for grid sampling"
+                f"split must be a single directory name: {self.split!r}"
             )
-        if (
-            self.parameter_grid_counts is not None
-            and self.total_num_grid_points != self.num_trials
-        ):
+        if not self.queue.strip():
+            raise ValueError("queue must be non-empty")
+        if not self.parameter_bounds:
+            raise ValueError("parameter_bounds must not be empty")
+        if self.total_num_events % self.jobs_total != 0:
             raise ValueError(
-                "num_trials must equal product of parameter_grid_counts"
+                f"total_num_events ({self.total_num_events}) must be divisible"
+                f" by num_trials * num_subtrials_per_trial ({self.jobs_total})"
             )
-        return self
+        if self.max_jobs is not None and self.jobs_total > self.max_jobs:
+            raise ValueError(
+                f"campaign requires {self.jobs_total} jobs,"
+                f" exceeding max_jobs={self.max_jobs}"
+            )
 
-    @property
-    def parent_dir_path(self) -> Path:
-        base = Path(self.source_path).parent if self.source_path else Path(".")
-        path = Path(self.parent_dir)
-        return path if path.is_absolute() else (base / path).resolve()
+        if self.sampling_type == "random":
+            if self.parameter_grid_counts is not None:
+                raise ValueError(
+                    "parameter_grid_counts is only valid for grid sampling"
+                )
+            if self.seed is None:
+                raise ValueError("random sampling requires a seed")
+        else:
+            counts = self.parameter_grid_counts
+            if counts is None:
+                raise ValueError("grid sampling requires parameter_grid_counts")
+            if set(counts) != set(self.parameter_bounds):
+                raise ValueError(
+                    "parameter_grid_counts keys must match parameter_bounds"
+                )
+            for name, count in counts.items():
+                bounds = self.parameter_bounds[name]
+                if count == 1 and bounds.left != bounds.right:
+                    raise ValueError(
+                        f"grid parameter {name!r} has count 1 but"
+                        f" left ({bounds.left}) != right ({bounds.right})"
+                    )
+            if prod(counts.values()) != self.num_trials:
+                raise ValueError(
+                    "num_trials must equal product of parameter_grid_counts"
+                )
+        return self
 
     def resolve_path(self, value: str) -> Path:
         path = Path(value)
@@ -242,6 +377,10 @@ class Campaign(BaseModel):
             return path
         base = Path(self.source_path).parent if self.source_path else Path(".")
         return (base / path).resolve()
+
+    @property
+    def parent_dir_path(self) -> Path:
+        return self.resolve_path(self.parent_dir)
 
     @property
     def sim_steer_path(self) -> Path:
@@ -260,55 +399,59 @@ class Campaign(BaseModel):
         return self.parent_dir_path / self.split
 
     @property
-    def num_events_per_trial(self) -> int:
-        return _divides(
-            self.total_num_events, self.num_trials, "events/trials"
-        )
-
-    @property
-    def num_events_per_subtrial(self) -> int:
-        return _divides(
-            self.num_events_per_trial,
-            self.num_subtrials_per_trial,
-            "events/subtrials",
-        )
-
-    @property
-    def total_num_grid_points(self) -> int | None:
-        if self.parameter_grid_counts is None:
-            return None
-        return prod(self.parameter_grid_counts.values())
-
-    @property
     def jobs_total(self) -> int:
         return self.num_trials * self.num_subtrials_per_trial
 
-    def identity(self) -> tuple:
-        bounds = tuple(
-            sorted(
-                (k, v.left, v.right) for k, v in self.parameter_bounds.items()
-            )
-        )
-        grid = (
-            tuple(sorted(self.parameter_grid_counts.items()))
-            if self.parameter_grid_counts is not None
-            else None
-        )
-        return (
-            self.split,
-            self.total_num_events,
-            self.num_trials,
-            self.num_subtrials_per_trial,
-            self.sampling_type,
-            self.seed,
-            bounds,
-            grid,
-            self.decay_template_hash,
-            self.sim_steer_hash,
-            self.recon_steer_hash,
+    @property
+    def events_per_trial(self) -> int:
+        return self.total_num_events // self.num_trials
+
+    @property
+    def events_per_subtrial(self) -> int:
+        return self.total_num_events // self.jobs_total
+
+    def check_files(self) -> list[str]:
+        issues: list[str] = []
+        for label, path in (
+            ("sim_steer", self.sim_steer_path),
+            ("recon_steer", self.recon_steer_path),
+            ("template_dec", self.template_dec_path),
+        ):
+            if not path.is_file():
+                issues.append(f"{label} not found: {path}")
+
+        if self.template_dec_path.is_file():
+            text = self.template_dec_path.read_text(encoding="utf-8")
+            template_params = decay_template_parameters(text)
+            bound_params = set(self.parameter_bounds)
+            if missing := sorted(template_params - bound_params):
+                issues.append(
+                    f"decay template parameters missing from bounds: {missing}"
+                )
+            if extra := sorted(bound_params - template_params):
+                issues.append(
+                    f"parameter_bounds unused in decay template: {extra}"
+                )
+        return issues
+
+    def identity(self) -> dict:
+        return self.model_dump(
+            include={
+                "split",
+                "total_num_events",
+                "num_trials",
+                "num_subtrials_per_trial",
+                "sampling_type",
+                "seed",
+                "parameter_bounds",
+                "parameter_grid_counts",
+                "decay_template_hash",
+                "sim_steer_hash",
+                "recon_steer_hash",
+            }
         )
 
-    def with_provenance(self) -> "Campaign":
+    def with_provenance(self) -> Campaign:
         return self.model_copy(
             update={
                 "decay_template_hash": file_sha256(self.template_dec_path),
@@ -326,75 +469,14 @@ class Campaign(BaseModel):
             data["template_dec"] = str(self.template_dec_path)
         return data
 
+    @classmethod
+    def load(cls, path: Path | str) -> Campaign:
+        resolved = Path(path).resolve()
+        data = yaml.safe_load(resolved.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Campaign file must contain a YAML mapping")
+        return cls.model_validate({**data, "source_path": str(resolved)})
 
-def load_campaign(path: Path | str) -> Campaign:
-    path = Path(path).resolve()
-    with open(path, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
-    if not isinstance(data, dict):
-        raise ValueError("Campaign file must contain a mapping")
-    return Campaign.model_validate({**data, "source_path": str(path)})
-
-
-def load_campaign_from_run(run_dir: Path | str) -> Campaign:
-    return load_campaign(FilePaths(run_dir).campaign)
-
-
-def decay_template_parameters(text: str) -> set[str]:
-    return set(PARAM_PATTERN.findall(text))
-
-
-def make_trials(
-    campaign: Campaign,
-    parameter_values_list: list[dict[str, float]],
-) -> list[Trial]:
-    if len(parameter_values_list) != campaign.num_trials:
-        raise ValueError("parameter list length must match num_trials")
-    trials: list[Trial] = []
-    for trial_num, parameter_values in enumerate(parameter_values_list):
-        jobs = []
-        for subtrial in range(campaign.num_subtrials_per_trial):
-            seed = None
-            if campaign.seed is not None:
-                seed = (
-                    campaign.seed
-                    + trial_num * campaign.num_subtrials_per_trial
-                    + subtrial
-                )
-            jobs.append(JobRecord(subtrial=subtrial, seed=seed))
-        trials.append(
-            Trial(
-                trial_num=trial_num,
-                num_events=campaign.num_events_per_trial,
-                num_subtrials=campaign.num_subtrials_per_trial,
-                parameter_values=parameter_values,
-                jobs=jobs,
-            )
-        )
-    return trials
-
-
-def save_trial(trial: Trial, dir_path: Path | str) -> None:
-    atomic_write_text(
-        FilePaths(dir_path).metadata,
-        trial.model_dump_json(indent=2) + "\n",
-    )
-
-
-def load_trial(dir_path: Path | str) -> Trial:
-    return Trial.model_validate_json(
-        FilePaths(dir_path).metadata.read_text(encoding="utf-8")
-    )
-
-
-def save_status(status: RunStatus, dir_path: Path | str) -> None:
-    atomic_write_text(
-        FilePaths(dir_path).status,
-        status.model_dump_json(indent=2) + "\n",
-    )
-
-
-def load_status(dir_path: Path | str) -> RunStatus:
-    return RunStatus.model_validate_json(
-        FilePaths(dir_path).status.read_text(encoding="utf-8")
-    )
+    @classmethod
+    def from_run(cls, run_dir: Path | str) -> Campaign:
+        return cls.load(RunPaths(Path(run_dir)).campaign)

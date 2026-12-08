@@ -1,184 +1,147 @@
 from __future__ import annotations
 
+import csv
+import io
+import shutil
+import sys
 from pathlib import Path
+from time import sleep
 
+import numpy as np
 import yaml
 from pydantic import ValidationError
 
-from .layout import refresh_status, report_run, setup_campaign
 from .model import (
+    Backend,
     Campaign,
-    decay_template_parameters,
-    load_campaign,
+    JobRecord,
+    RunPaths,
+    Trial,
+    TrialPaths,
+    atomic_write,
+    format_decay,
+    format_error,
+    tail_lines,
 )
-from .submit import submit_campaign
+from .runner import refresh_run, submit_job, write_wrapper
 
 
-def format_error(exc: Exception) -> list[str]:
-    if isinstance(exc, ValidationError):
-        issues: list[str] = []
-        for err in exc.errors():
-            loc = ".".join(str(part) for part in err.get("loc", ()))
-            msg = err.get("msg", str(err))
-            issues.append(f"{loc}: {msg}" if loc else msg)
-        return issues or [str(exc)]
-    return [str(exc)]
-
-
-def _load_or_error(campaign_path: Path | str) -> tuple[Campaign | None, list[str]]:
-    try:
-        return load_campaign(campaign_path), []
-    except (ValidationError, ValueError, yaml.YAMLError, OSError) as exc:
-        return None, format_error(exc)
-
-
-def validate_campaign(campaign: Campaign) -> list[str]:
-    issues: list[str] = []
-    if (
-        not campaign.split
-        or campaign.split in (".", "..")
-        or Path(campaign.split).name != campaign.split
-    ):
-        issues.append(
-            f"split must be a single safe directory name: {campaign.split!r}"
-        )
-    if not campaign.queue.strip():
-        issues.append("queue must be non-empty")
-
-    for label, path in (
-        ("sim_steer", campaign.sim_steer_path),
-        ("recon_steer", campaign.recon_steer_path),
-        ("template_dec", campaign.template_dec_path),
-    ):
-        if not path.is_file():
-            issues.append(f"{label} not found: {path}")
-
-    if campaign.total_num_events <= 0:
-        issues.append("total_num_events must be positive")
-    if campaign.num_trials <= 0:
-        issues.append("num_trials must be positive")
-    if campaign.num_subtrials_per_trial <= 0:
-        issues.append("num_subtrials_per_trial must be positive")
-    if (
-        campaign.total_num_events > 0
-        and campaign.num_trials > 0
-        and campaign.num_subtrials_per_trial > 0
-    ):
-        try:
-            _ = campaign.num_events_per_subtrial
-        except ValueError as exc:
-            issues.append(f"invalid campaign sizing: {exc}")
-
-    if not campaign.parameter_bounds:
-        issues.append("parameter_bounds must not be empty")
-
-    if campaign.sampling_type == "random" and campaign.seed is None:
-        issues.append("random sampling requires a seed")
-
+def sample_parameters(campaign: Campaign) -> list[dict[str, float]]:
+    names = list(campaign.parameter_bounds)
     if campaign.sampling_type == "grid":
         counts = campaign.parameter_grid_counts or {}
-        if set(counts) != set(campaign.parameter_bounds):
-            issues.append(
-                "parameter_grid_counts keys must match parameter_bounds"
+        axes = [
+            np.linspace(
+                campaign.parameter_bounds[n].left,
+                campaign.parameter_bounds[n].right,
+                counts[n],
             )
-        else:
-            for name, count in counts.items():
-                if count < 1:
-                    issues.append(
-                        f"parameter_grid_counts[{name!r}] must be >= 1"
-                    )
-                elif count == 1:
-                    bounds = campaign.parameter_bounds[name]
-                    if bounds.left != bounds.right:
-                        issues.append(
-                            f"parameter {name!r} has grid count 1 but"
-                            f" left ({bounds.left}) != right ({bounds.right})"
-                        )
-
-    if campaign.template_dec_path.is_file():
-        text = campaign.template_dec_path.read_text(encoding="utf-8")
-        template_params = decay_template_parameters(text)
-        bound_params = set(campaign.parameter_bounds)
-        missing = template_params - bound_params
-        extra = bound_params - template_params
-        if missing:
-            issues.append(
-                "decay template parameters missing from"
-                f" parameter_bounds: {sorted(missing)}"
-            )
-        if extra:
-            issues.append(
-                "parameter_bounds not used in decay template:"
-                f" {sorted(extra)}"
-            )
-
-    if campaign.max_jobs is not None and campaign.max_jobs <= 0:
-        issues.append("max_jobs must be positive when set")
-    if (
-        campaign.max_jobs is not None
-        and campaign.jobs_total > campaign.max_jobs
-    ):
-        issues.append(
-            f"campaign would create {campaign.jobs_total} jobs but"
-            f" max_jobs={campaign.max_jobs}"
+            for n in names
+        ]
+        stacked = np.column_stack(
+            [g.ravel() for g in np.meshgrid(*axes, indexing="ij")]
         )
-    if campaign.max_retries is not None and campaign.max_retries < 0:
-        issues.append("max_retries must be non-negative when set")
-    return issues
+        return [dict(zip(names, row.tolist())) for row in stacked]
+
+    rng = np.random.default_rng(campaign.seed)
+    lows = [campaign.parameter_bounds[n].left for n in names]
+    highs = [campaign.parameter_bounds[n].right for n in names]
+    samples = rng.uniform(lows, highs, size=(campaign.num_trials, len(names)))
+    return [dict(zip(names, row.tolist())) for row in samples]
+
+
+def _make_trials(campaign: Campaign) -> list[Trial]:
+    trials: list[Trial] = []
+    n_sub = campaign.num_subtrials_per_trial
+    for trial_num, params in enumerate(sample_parameters(campaign)):
+        jobs = [
+            JobRecord(
+                subtrial=i,
+                seed=(
+                    None
+                    if campaign.seed is None
+                    else campaign.seed + trial_num * n_sub + i
+                ),
+            )
+            for i in range(n_sub)
+        ]
+        trials.append(
+            Trial(
+                trial_num=trial_num,
+                num_events=campaign.events_per_trial,
+                num_subtrials=n_sub,
+                parameter_values=params,
+                jobs=jobs,
+            )
+        )
+    return trials
+
+
+def _write_parameters_csv(path: Path, trials: list[Trial]) -> None:
+    if not trials:
+        atomic_write(path, "")
+        return
+    names = sorted(trials[0].parameter_values)
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=["trial_num", "num_events", *names])
+    writer.writeheader()
+    for t in trials:
+        writer.writerow(
+            {
+                "trial_num": t.trial_num,
+                "num_events": t.num_events,
+                **t.parameter_values,
+            }
+        )
+    atomic_write(path, buf.getvalue())
+
+
+def _load_and_check(
+    campaign_path: Path | str,
+) -> tuple[Campaign | None, list[str]]:
+    try:
+        campaign = Campaign.load(campaign_path)
+    except (ValidationError, ValueError, yaml.YAMLError, OSError) as exc:
+        return None, format_error(exc)
+    return campaign, campaign.check_files()
 
 
 def validate(campaign_path: Path | str) -> dict:
     resolved = str(Path(campaign_path).resolve())
-    campaign, load_issues = _load_or_error(campaign_path)
-    if campaign is None:
-        return {
-            "ok": False,
-            "issues": load_issues,
-            "campaign_path": resolved,
-            "run_dir": None,
-        }
-    issues = validate_campaign(campaign)
+    campaign, issues = _load_and_check(campaign_path)
     return {
-        "ok": len(issues) == 0,
+        "ok": campaign is not None and not issues,
         "issues": issues,
         "campaign_path": resolved,
-        "run_dir": str(campaign.run_dir),
+        "run_dir": None if campaign is None else str(campaign.run_dir),
     }
 
 
 def plan(campaign_path: Path | str) -> dict:
-    campaign, load_issues = _load_or_error(campaign_path)
+    campaign, issues = _load_and_check(campaign_path)
     if campaign is None:
-        return {"ok": False, "issues": load_issues}
-    issues = validate_campaign(campaign)
-    try:
-        events_per_trial: int | None = campaign.num_events_per_trial
-    except ValueError:
-        events_per_trial = None
-    try:
-        events_per_subtrial: int | None = campaign.num_events_per_subtrial
-    except ValueError:
-        events_per_subtrial = None
+        return {"ok": False, "issues": issues}
+    base = campaign.model_dump(
+        exclude={
+            "parent_dir",
+            "sim_steer",
+            "recon_steer",
+            "template_dec",
+            "parameter_bounds",
+            "parameter_grid_counts",
+            "decay_template_hash",
+            "sim_steer_hash",
+            "recon_steer_hash",
+        }
+    )
     return {
-        "ok": len(issues) == 0,
+        "ok": not issues,
         "issues": issues,
-        "split": campaign.split,
+        **base,
         "run_dir": str(campaign.run_dir),
-        "num_trials": campaign.num_trials,
-        "num_subtrials_per_trial": campaign.num_subtrials_per_trial,
         "jobs_total": campaign.jobs_total,
-        "total_num_events": campaign.total_num_events,
-        "events_per_trial": events_per_trial,
-        "events_per_subtrial": events_per_subtrial,
-        "sampling_type": campaign.sampling_type,
-        "seed": campaign.seed,
-        "queue": campaign.queue,
-        "keep_sim": campaign.keep_sim,
-        "max_jobs": campaign.max_jobs,
-        "max_retries": campaign.max_retries,
-        "basf2_release": campaign.basf2_release,
-        "globaltag": campaign.globaltag,
-        "background_overlay": campaign.background_overlay,
+        "events_per_trial": campaign.events_per_trial,
+        "events_per_subtrial": campaign.events_per_subtrial,
         "parameter_names": sorted(campaign.parameter_bounds),
         "sim_steer": str(campaign.sim_steer_path),
         "recon_steer": str(campaign.recon_steer_path),
@@ -191,19 +154,94 @@ def plan(campaign_path: Path | str) -> dict:
 
 
 def setup(campaign_path: Path | str, *, exist_ok: bool = False) -> dict:
-    campaign, load_issues = _load_or_error(campaign_path)
-    if campaign is None:
-        return {"ok": False, "issues": load_issues, "run_dir": None}
-    issues = validate_campaign(campaign)
-    if issues:
+    campaign, issues = _load_and_check(campaign_path)
+    if campaign is None or issues:
         return {
             "ok": False,
             "issues": issues,
-            "run_dir": str(campaign.run_dir),
+            "run_dir": None if campaign is None else str(campaign.run_dir),
         }
-    run_dir = setup_campaign(campaign, exist_ok=exist_ok)
-    status = refresh_status(run_dir, query_lsf=False)
-    return {"ok": True, "run_dir": str(run_dir), "status": status.model_dump()}
+
+    campaign = campaign.with_provenance()
+    run_paths = RunPaths(campaign.run_dir)
+
+    if run_paths.root.exists():
+        if not exist_ok:
+            raise FileExistsError(
+                f"Run directory already exists: {run_paths.root}."
+                " Pass exist_ok=True to reuse an identical layout."
+            )
+        if not run_paths.campaign.is_file():
+            raise FileExistsError(
+                f"Run directory exists without campaign.yaml: {run_paths.root}"
+            )
+        if Campaign.from_run(run_paths.root).identity() != campaign.identity():
+            raise FileExistsError(
+                f"Run directory exists with different campaign:"
+                f" {run_paths.root}"
+            )
+        status = refresh_run(run_paths.root, query_lsf_queue=False)
+        return {
+            "ok": True,
+            "run_dir": str(run_paths.root),
+            "status": status.model_dump(),
+        }
+
+    template = campaign.template_dec_path.read_text(encoding="utf-8")
+    trials = _make_trials(campaign)
+    decays = [format_decay(template, t.parameter_values) for t in trials]
+
+    run_paths.root.mkdir(parents=True, exist_ok=False)
+    try:
+        atomic_write(
+            run_paths.campaign,
+            yaml.safe_dump(
+                campaign.to_yaml_dict(absolute_paths=True), sort_keys=False
+            ),
+        )
+        shutil.copy2(campaign.template_dec_path, run_paths.template)
+        for trial, decay_text in zip(trials, decays):
+            tpaths = run_paths.trial(trial.trial_num)
+            tpaths.root.mkdir()
+            atomic_write(tpaths.decay, decay_text)
+            trial.save(tpaths.root)
+        _write_parameters_csv(run_paths.parameters, trials)
+        status = refresh_run(run_paths.root, query_lsf_queue=False)
+    except BaseException:
+        shutil.rmtree(run_paths.root, ignore_errors=True)
+        raise
+
+    return {
+        "ok": True,
+        "run_dir": str(run_paths.root),
+        "status": status.model_dump(),
+    }
+
+
+def _actionable_jobs(
+    run_paths: RunPaths,
+    *,
+    only_failed: bool,
+    max_retries: int | None,
+) -> tuple[list[tuple[TrialPaths, Trial, JobRecord]], int]:
+    planned: list[tuple[TrialPaths, Trial, JobRecord]] = []
+    skipped = 0
+    allowed = ("failed",) if only_failed else ("ready", "failed")
+    for trial_dir in run_paths.trial_dirs():
+        trial = Trial.load(trial_dir)
+        tpaths = TrialPaths(trial_dir)
+        for job in trial.jobs:
+            if job.state not in allowed:
+                continue
+            if (
+                job.state == "failed"
+                and max_retries is not None
+                and job.retries >= max_retries
+            ):
+                skipped += 1
+                continue
+            planned.append((tpaths, trial, job))
+    return planned, skipped
 
 
 def submit(
@@ -212,57 +250,133 @@ def submit(
     dry_run: bool = True,
     yes: bool = False,
     only_failed: bool = False,
-    backend: str = "lsf",
+    backend: Backend = "lsf",
     limit: int | None = None,
+    batch_size: int = 200,
+    batch_wait_sec: int = 30,
+    job_wait_sec: float = 0.1,
     verbose: bool = True,
 ) -> dict:
-    campaign, load_issues = _load_or_error(campaign_path)
-    if campaign is None:
-        return {"ok": False, "issues": load_issues}
-    issues = validate_campaign(campaign)
-    if issues:
+    campaign, issues = _load_and_check(campaign_path)
+    if campaign is None or issues:
         return {"ok": False, "issues": issues}
     if not campaign.run_dir.exists():
         return {
             "ok": False,
             "issues": [
-                f"run directory missing: {campaign.run_dir}."
-                " Run setup first."
+                f"run directory missing: {campaign.run_dir}. Run setup first."
             ],
         }
-    result = submit_campaign(
-        campaign,
-        dry_run=dry_run,
-        yes=yes,
+    if not dry_run and not yes:
+        raise RuntimeError(
+            "Refusing to submit without yes=True"
+            " (or pass dry_run=True to plan only)."
+        )
+    if limit is not None and limit <= 0:
+        raise ValueError("limit must be positive when set")
+
+    run_paths = RunPaths(campaign.run_dir)
+    if run_paths.campaign.is_file():
+        campaign = Campaign.from_run(run_paths.root)
+
+    planned, skipped_max_retries = _actionable_jobs(
+        run_paths,
         only_failed=only_failed,
-        backend=backend,
-        limit=limit,
-        verbose=verbose,
+        max_retries=campaign.max_retries,
     )
-    result["ok"] = True
-    return result
+    if limit is not None:
+        planned = planned[:limit]
+    if campaign.max_jobs is not None and len(planned) > campaign.max_jobs:
+        raise RuntimeError(
+            f"Refusing to submit {len(planned)} jobs;"
+            f" max_jobs={campaign.max_jobs}"
+        )
 
+    template = campaign.template_dec_path.read_text(encoding="utf-8")
+    results: list[dict] = []
+    submitted = 0
 
-def poll(run_dir: Path | str, *, query_lsf: bool = True) -> dict:
+    try:
+        for idx, (tpaths, trial, job) in enumerate(planned):
+            i = job.subtrial
+            was_failed = job.state == "failed"
+            wrapper = tpaths.wrapper(i)
+
+            if not dry_run:
+                if not tpaths.decay.is_file():
+                    atomic_write(
+                        tpaths.decay,
+                        format_decay(template, trial.parameter_values),
+                    )
+                for stale in (
+                    tpaths.exit_code(i),
+                    tpaths.started(i),
+                    tpaths.recon(i),
+                ):
+                    stale.unlink(missing_ok=True)
+                write_wrapper(
+                    tpaths,
+                    campaign,
+                    trial,
+                    job,
+                    attempt=job.retries + (2 if was_failed else 1),
+                )
+
+            res = submit_job(
+                wrapper,
+                queue=campaign.queue,
+                lsf_log=tpaths.lsf_log(i),
+                dry_run=dry_run,
+                backend=backend,
+            )
+            results.append(
+                {
+                    "trial_num": trial.trial_num,
+                    "subtrial": i,
+                    "command": res.command,
+                    "job_id": res.job_id,
+                    "dry_run": res.dry_run,
+                }
+            )
+            if verbose:
+                prefix = "[dry-run] " if dry_run else ""
+                print(
+                    f"{prefix}trial={trial.trial_num} subtrial={i}"
+                    f" job_id={res.job_id} cmd={res.command}",
+                    file=sys.stderr,
+                )
+            if not dry_run:
+                job.job_id = res.job_id
+                job.log_path = str(tpaths.log(i))
+                job.wrapper_path = str(wrapper)
+                if was_failed:
+                    job.retries += 1
+                if backend == "local" and res.returncode != 0:
+                    job.state = "failed"
+                    job.exit_code = res.returncode
+                    job.error = f"local job failed (exit {res.returncode})"
+                else:
+                    job.state = "submitted"
+                    job.exit_code = None
+                    job.error = None
+                trial.save(tpaths.root)
+                submitted += 1
+                if backend == "lsf" and idx + 1 < len(planned):
+                    sleep(job_wait_sec)
+                    if submitted % batch_size == 0:
+                        sleep(batch_wait_sec)
+    finally:
+        status = refresh_run(run_paths.root, query_lsf_queue=False)
+
     return {
         "ok": True,
-        "status": refresh_status(run_dir, query_lsf=query_lsf).model_dump(),
+        "dry_run": dry_run,
+        "planned_jobs": len(planned),
+        "submitted_jobs": 0 if dry_run else submitted,
+        "skipped_max_retries": skipped_max_retries,
+        "jobs": results,
+        "status": status.model_dump(),
     }
-
-
-def report(
-    run_dir: Path | str,
-    *,
-    log_tail_lines: int = 20,
-    query_lsf: bool = True,
-) -> dict:
-    result = report_run(
-        run_dir,
-        log_tail_lines=log_tail_lines,
-        query_lsf=query_lsf,
-    )
-    result["ok"] = True
-    return result
 
 
 def retry_failed(
@@ -270,7 +384,7 @@ def retry_failed(
     *,
     dry_run: bool = True,
     yes: bool = False,
-    backend: str = "lsf",
+    backend: Backend = "lsf",
     limit: int | None = None,
     verbose: bool = True,
 ) -> dict:
@@ -285,6 +399,49 @@ def retry_failed(
     )
 
 
+def poll(run_dir: Path | str, *, query_lsf: bool = True) -> dict:
+    status = refresh_run(run_dir, query_lsf_queue=query_lsf)
+    return {"ok": True, "status": status.model_dump()}
+
+
+def report(
+    run_dir: Path | str,
+    *,
+    log_tail_lines: int = 20,
+    query_lsf: bool = True,
+) -> dict:
+    status = refresh_run(run_dir, query_lsf_queue=query_lsf)
+    failed: list[dict] = []
+    for trial_dir in RunPaths(Path(run_dir)).trial_dirs():
+        trial = Trial.load(trial_dir)
+        tpaths = TrialPaths(trial_dir)
+        for job in trial.jobs:
+            if job.state != "failed":
+                continue
+            entry: dict = {
+                "trial_num": trial.trial_num,
+                **job.model_dump(
+                    include={
+                        "subtrial",
+                        "job_id",
+                        "exit_code",
+                        "log_path",
+                        "error",
+                        "retries",
+                    }
+                ),
+            }
+            if log_tail_lines > 0:
+                if job.log_path:
+                    entry["log_tail"] = tail_lines(job.log_path, log_tail_lines)
+                lsf_log = tpaths.lsf_log(job.subtrial)
+                if lsf_log.is_file():
+                    entry["lsf_log_path"] = str(lsf_log)
+                    entry["lsf_log_tail"] = tail_lines(lsf_log, log_tail_lines)
+            failed.append(entry)
+    return {"ok": True, "status": status.model_dump(), "failed_jobs": failed}
+
+
 def resolve_run_dir(
     run_dir: Path | str | None,
     campaign_path: Path | str | None,
@@ -292,5 +449,5 @@ def resolve_run_dir(
     if run_dir is not None:
         return Path(run_dir)
     if campaign_path is None:
-        raise ValueError("Provide --run-dir or a campaign file")
-    return load_campaign(campaign_path).run_dir
+        raise ValueError("Provide --run-dir or --campaign")
+    return Campaign.load(campaign_path).run_dir

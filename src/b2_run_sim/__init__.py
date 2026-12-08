@@ -10,14 +10,26 @@ from .api import (
     submit,
     validate,
 )
-from .model import Campaign, Interval, JobRecord, RunStatus, Trial
+from .model import (
+    Campaign,
+    Interval,
+    JobRecord,
+    RunPaths,
+    RunStatus,
+    StateCounts,
+    Trial,
+    TrialPaths,
+)
 
 __all__ = [
     "Campaign",
     "Interval",
     "JobRecord",
+    "RunPaths",
     "RunStatus",
+    "StateCounts",
     "Trial",
+    "TrialPaths",
     "validate",
     "plan",
     "setup",
