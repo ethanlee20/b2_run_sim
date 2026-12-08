@@ -1,9 +1,9 @@
 from typing import Any
 from itertools import product
-from dataclasses import dataclass, asdict, fields, is_dataclass
-from copy import deepcopy
+from dataclasses import dataclass, is_dataclass
 from pathlib import Path
 from json import load, dump
+from hashlib import sha256
 
 
 def product_combine(d: dict[Any, list | tuple]):
@@ -22,11 +22,10 @@ def safer_convert_to_int(
 def load_json(
     path: Path | str,
 ) -> dict:
-
     path = Path(path)
     if not path.is_file():
-        raise FileNotFoundError
-    with open(path, "r") as f:
+        raise FileNotFoundError(path)
+    with open(path, "r", encoding="utf-8") as f:
         out = load(f)
     return out
 
@@ -34,70 +33,61 @@ def load_json(
 def dump_json(
     obj: dict,
     path: Path | str,
+    *,
+    overwrite: bool = False,
 ) -> None:
     path = Path(path)
-    with open(path, "x") as f:
-        return dump(
-            obj,
-            f,
-            indent=4,
-        )
+    mode = "w" if overwrite else "x"
+    with open(path, mode, encoding="utf-8") as f:
+        dump(obj, f, indent=4)
+        f.write("\n")
 
 
-def read_from_nested_dict(dict_, keys: list):
-    for key in keys:
-        dict_ = dict_[key]
-    return dict_
+def dataclass_to_dict(obj: Any) -> Any:
+    if is_dataclass(obj):
+        return {f.name: dataclass_to_dict(getattr(obj, f.name))
+                for f in obj.__dataclass_fields__.values()}
+    if isinstance(obj, dict):
+        return {k: dataclass_to_dict(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [dataclass_to_dict(v) for v in obj]
+    return obj
 
 
-def write_to_nested_dict(dict_, keys: list, value):
-    dict_ = read_from_nested_dict(dict_, keys[:-1])
-    dict_[keys[-1]] = value
+def save_dataclass_to_json_file(
+    obj,
+    path: Path | str,
+    *,
+    overwrite: bool = False,
+) -> None:
+    dump_json(dataclass_to_dict(obj), path, overwrite=overwrite)
 
 
-def _rebuild_dataclass(cls, dict_: dict, keys: list | None = None):
-    if not is_dataclass(cls):
-        return
-    if keys is None:
-        keys = []
-    for field_ in fields(cls):
-        _rebuild_dataclass(field_.type, dict_, keys=keys + [field_.name])
-    if keys == []:
-        out = cls(**dict_)
-        return out
-    write_to_nested_dict(dict_, keys, cls(**read_from_nested_dict(dict_, keys)))
+def file_sha256(path: Path | str) -> str:
+    path = Path(path)
+    digest = sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
-def rebuild_dataclass(cls, dict_: dict):
-    """
-    dict_ must not contain dataclasses.
-    """
-    dict_ = deepcopy(dict_)
-    out = _rebuild_dataclass(cls, dict_)
-    return out
-
-
-def load_dataclass_from_json_file(cls: Any, path: Path | str):
-    dict_ = load_json(path)
-    out = rebuild_dataclass(cls, dict_)
-    return out
-
-
-def save_dataclass_to_json_file(obj, path):
-    dict_ = asdict(obj)
-    dump_json(dict_, path)
-
-
-def linspace(start: float, stop: float, num_points: int, eps:float=1e-5) -> list[float, ...]:
+def linspace(
+    start: float,
+    stop: float,
+    num_points: int,
+    eps: float = 1e-5,
+) -> list[float]:
     if num_points < 1:
-        raise ValueError("Need at least two points." f" Got: {num_points} points")
+        raise ValueError(
+            "Need at least one point." f" Got: {num_points} points"
+        )
     if num_points == 1:
         if start != stop:
-            raise ValueError("If creating only one point, start must equal stop.")
-        out = [
-            start,
-        ]
-        return out
+            raise ValueError(
+                "If creating only one point, start must equal stop."
+            )
+        return [start]
     num_spaces = num_points - 1
     spacing = (stop - start) / num_spaces
     out = [start + i * spacing for i in range(num_points)]
@@ -115,6 +105,14 @@ class Interval:
         return (self.left, self.right)
 
     def __iter__(self):
-        tuple_ = self.as_tuple()
-        out = tuple_.__iter__()
-        return out
+        return iter(self.as_tuple())
+
+    @classmethod
+    def from_value(cls, value) -> "Interval":
+        if isinstance(value, Interval):
+            return value
+        if isinstance(value, dict):
+            return cls(float(value["left"]), float(value["right"]))
+        if isinstance(value, (list, tuple)) and len(value) == 2:
+            return cls(float(value[0]), float(value[1]))
+        raise TypeError(f"Cannot build Interval from {value!r}")

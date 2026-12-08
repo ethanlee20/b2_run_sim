@@ -1,0 +1,17 @@
+split: val
+parent_dir: data
+sim_steer: steer_sim.py
+recon_steer: steer_recon.py
+template_dec: dec.dec
+queue: l
+keep_sim: false
+seed: 123
+max_jobs: 500
+total_num_events: 1000
+num_trials: 4
+num_subtrials_per_trial: 2
+sampling_type: random
+parameter_bounds:
+  dC_7: [0, 0]
+  dC_9: [-2, 1]
+  dC_10: [0, 0]
