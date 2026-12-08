@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "b2_run_sim"
-version = "0.2.0"
+version = "0.2.1"
 authors = [
   { name="Ethan Lee", email="elee20@hawaii.edu" },
 ]
@@ -14,6 +14,7 @@ requires-python = ">=3.11"
 dependencies = [
   "PyYAML>=6.0",
   "click>=8.1",
+  "pydantic>=2.0",
 ]
 classifiers = [
   "Programming Language :: Python :: 3",

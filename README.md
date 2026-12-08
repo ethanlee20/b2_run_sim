@@ -11,10 +11,10 @@ src/b2_run_sim/
   layout.py   # sampling, run-dir setup, status refresh
   submit.py   # wrappers + LSF/local submission
   cli.py      # b2-run-sim entry point
-  util.py     # Interval, json, hashing helpers
+  util.py     # small hashing / sampling helpers
 ```
 
-Install (submitter Python; workers only need `basf2` + shared files):
+Submitter deps: `PyYAML`, `click`, `pydantic`. Workers only need `basf2` + shared files.
 
 ```bash
 pip install -e .

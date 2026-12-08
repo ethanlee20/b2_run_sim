@@ -259,4 +259,4 @@ def report_run(run_dir: Path | str) -> dict:
                         "retries": job.retries,
                     }
                 )
-    return {"status": status.__dict__, "failed_jobs": failed}
+    return {"status": status.model_dump(), "failed_jobs": failed}
