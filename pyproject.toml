@@ -25,10 +25,18 @@ license = "MIT"
 license-files = ["LICEN[CS]E*"]
 
 [project.optional-dependencies]
+parquet = [
+  "uproot>=5.0",
+  "pyarrow>=15.0",
+  "pandas>=2.0",
+]
 dev = [
   "pytest>=8.0",
   "flake8>=7.0",
   "flake8-bugbear>=24.0",
+  "uproot>=5.0",
+  "pyarrow>=15.0",
+  "pandas>=2.0",
 ]
 
 [project.urls]

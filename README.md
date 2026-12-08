@@ -10,7 +10,8 @@ Requires Python ≥ 3.11 on the submitter host (`PyYAML`, `typer`, `pydantic`, `
 
 ```bash
 pip install -e .
-pip install -e ".[dev]"   # adds pytest, flake8
+pip install -e ".[parquet]" # optional: export ROOT outputs to Parquet
+pip install -e ".[dev]"     # adds pytest, flake8, and parquet deps
 ```
 
 ## Quickstart
@@ -31,6 +32,7 @@ b2-run-sim submit campaign_train.yaml --no-dry-run --yes             # submit re
 b2-run-sim poll --campaign campaign_train.yaml    # or --run-dir <dir>; --no-bjobs skips LSF query
 b2-run-sim report --campaign campaign_train.yaml --tail 20           # failed jobs + log tails
 b2-run-sim submit campaign_train.yaml --failed --no-dry-run --yes    # retry failed jobs
+b2-run-sim export --campaign campaign_train.yaml                     # ROOT -> Parquet (optional extra)
 ```
 
 Pass `--backend local` to `submit` to run wrappers synchronously via `bash` without LSF, and `--quiet` to suppress per-job `stderr` lines.
@@ -90,17 +92,28 @@ Jobs transition through `ready` → `submitted` → `running` → `complete` | `
 - **`complete`:** wrapper exited `0` and `recon_<i>.root` is non-empty.
 - **`failed`:** non-zero exit, exit `0` without output, LSF `EXIT`/`ZOMBI`, or an LSF job missing from `bjobs` without an exit code.
 - **JSON responses:** every command returns `{"ok": true|false, ...}` (`"issues": [...]` on error). `poll` and `report` include `status` (`state`, `trials`, and `jobs` counts per state); `report` also includes `failed_jobs` with `error`, `retries`, `log_path`, and `log_tail`.
+- **Parquet export (`[parquet]` extra):** `b2-run-sim export` converts each completed `recon_<i>.root` file's data `TTree`s (skipping `persistent` by default; filter with `--tree`) into `<out_dir>/<tree>/trial_<t>/subtrial_<i>.parquet` (default `<out_dir>` = `<run_dir>/parquet`), adding `trial_num`, `subtrial`, and parameter columns and casting `float64` → `float32` (`--no-float32` keeps `float64`). Load all trials for a tree with `pd.read_parquet("<out_dir>/<tree>")` (`--allow-incomplete`, `--overwrite`).
 
 ## Python API
 
 ```python
-from b2_run_sim import validate, plan, setup, submit, poll, report, retry_failed
+from b2_run_sim import (
+    validate,
+    plan,
+    setup,
+    submit,
+    poll,
+    report,
+    export,
+    retry_failed,
+)
 
 validate("campaign_train.yaml")
 run_dir = setup("campaign_train.yaml", exist_ok=True)["run_dir"]
 submit("campaign_train.yaml", dry_run=False, yes=True, limit=1)
 poll(run_dir)
 report(run_dir, log_tail_lines=20)
+export(run_dir)
 ```
 
 ## Development
@@ -110,4 +123,4 @@ pytest -v
 flake8 src tests
 ```
 
-Modules under `src/b2_run_sim/`: `model.py` (Pydantic schemas & I/O), `runner.py` (wrappers, LSF/local submission, `bjobs` polling), `api.py` (campaign workflow), `cli.py` (Typer JSON CLI).
+Modules under `src/b2_run_sim/`: `model.py` (Pydantic schemas & I/O), `runner.py` (wrappers, LSF/local submission, `bjobs` polling), `export.py` (optional ROOT → Parquet export), `api.py` (campaign workflow), `cli.py` (Typer JSON CLI).

@@ -451,3 +451,26 @@ def resolve_run_dir(
     if campaign_path is None:
         raise ValueError("Provide --run-dir or --campaign")
     return Campaign.load(campaign_path).run_dir
+
+
+def export(
+    run_dir: Path | str,
+    *,
+    out_dir: Path | str | None = None,
+    trees: list[str] | None = None,
+    float32: bool = True,
+    allow_incomplete: bool = False,
+    overwrite: bool = False,
+    query_lsf: bool = True,
+) -> dict:
+    from .export import export_run
+
+    return export_run(
+        run_dir,
+        out_dir=out_dir,
+        trees=trees,
+        float32=float32,
+        allow_incomplete=allow_incomplete,
+        overwrite=overwrite,
+        query_lsf=query_lsf,
+    )

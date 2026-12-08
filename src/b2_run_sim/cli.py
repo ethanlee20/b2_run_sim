@@ -136,6 +136,31 @@ def report_cmd(
     )
 
 
+@app.command("export")
+def export_cmd(
+    run_dir: Path | None = None,
+    campaign: CampaignOpt = None,
+    out_dir: Path | None = None,
+    tree: Annotated[list[str] | None, typer.Option("--tree")] = None,
+    float32: bool = True,
+    allow_incomplete: bool = False,
+    overwrite: bool = False,
+    bjobs: bool = True,
+) -> None:
+    """Export recon ROOT trees to flat Parquet files with trial metadata."""
+    _run(
+        lambda: api.export(
+            api.resolve_run_dir(run_dir, campaign),
+            out_dir=out_dir,
+            trees=tree,
+            float32=float32,
+            allow_incomplete=allow_incomplete,
+            overwrite=overwrite,
+            query_lsf=bjobs,
+        )
+    )
+
+
 main = app
 
 if __name__ == "__main__":

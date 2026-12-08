@@ -15,6 +15,7 @@ from b2_run_sim import (
     Interval,
     Trial,
     TrialPaths,
+    export,
     plan,
     poll,
     report,
@@ -384,3 +385,114 @@ def test_cli_outputs_pure_json_even_when_verbose_or_failing(tmp_path: Path):
     res = runner.invoke(app, ["poll", "--run-dir", str(tmp_path / "missing")])
     assert res.exit_code == 1
     assert not json.loads(res.stdout)["ok"]
+
+
+def _write_fake_recon_roots(run_dir: Path) -> None:
+    import numpy as np
+    import uproot
+
+    for trial_num in (0, 1):
+        tpaths = TrialPaths(run_dir / str(trial_num))
+        for subtrial in (0, 1):
+            recon = tpaths.recon(subtrial)
+            with uproot.recreate(recon) as f:
+                f.mktree(
+                    "gen",
+                    {
+                        "M": np.array([5.28, 5.27], dtype=np.float64),
+                        "PDG": np.array([511, -511], dtype=np.int32),
+                    },
+                )
+                if trial_num == 1 and subtrial == 1:
+                    f.mktree("reco", {"p": np.array([], dtype=np.float64)})
+                else:
+                    f.mktree(
+                        "reco",
+                        {"p": np.array([1.5 + subtrial], dtype=np.float64)},
+                    )
+                f.mktree("persistent", {"meta": np.array([1], dtype=np.int32)})
+            tpaths.exit_code(subtrial).write_text("0\n", encoding="utf-8")
+
+
+def test_export_root_to_parquet(tmp_path: Path):
+    import numpy as np
+    import pandas as pd
+
+    campaign = write_campaign(tmp_path)
+    run_dir = Path(setup(campaign)["run_dir"])
+
+    # Incomplete campaign is rejected by default
+    blocked = export(run_dir, query_lsf=False)
+    assert not blocked["ok"]
+
+    _write_fake_recon_roots(run_dir)
+    res = export(run_dir, query_lsf=False)
+    assert res["ok"], res
+    assert res["trees"] == ["gen", "reco"]
+    assert res["files_written"] == 8
+    assert res["rows_written"] == {"gen": 8, "reco": 3}
+
+    out_dir = Path(res["out_dir"])
+    assert not (out_dir / "persistent").exists()
+
+    # Whole-tree load combines all trials cleanly with int32 trial_num/subtrial
+    df_gen = pd.read_parquet(out_dir / "gen")
+    assert len(df_gen) == 8
+    assert df_gen["M"].dtype == np.float32
+    assert df_gen["PDG"].dtype == np.int32
+    assert df_gen["trial_num"].dtype == np.int32
+    assert df_gen["subtrial"].dtype == np.int32
+    assert df_gen["a"].dtype == np.float32
+    assert df_gen["b"].dtype == np.float32
+    assert sorted(df_gen["trial_num"].unique().tolist()) == [0, 1]
+
+    # Predicate pushdown on trial_num works cleanly
+    df_t0 = pd.read_parquet(out_dir / "gen", filters=[("trial_num", "==", 0)])
+    assert len(df_t0) == 4
+    t0_params = Trial.load(run_dir / "0").parameter_values
+    assert np.isclose(df_t0["a"].iloc[0], t0_params["a"])
+
+    # Single subtrial file also contains trial_num, subtrial, and parameters
+    df_single = pd.read_parquet(out_dir / "gen" / "trial_0" / "subtrial_0.parquet")
+    assert list(df_single["trial_num"]) == [0, 0]
+    assert list(df_single["subtrial"]) == [0, 0]
+
+    # Empty (0-row) subtrial reco file merges cleanly with non-empty ones
+    df_reco = pd.read_parquet(out_dir / "reco")
+    assert len(df_reco) == 3
+    assert df_reco["p"].dtype == np.float32
+
+    # Existing files require overwrite=True
+    with pytest.raises(FileExistsError):
+        export(run_dir, query_lsf=False)
+
+    # --no-float32 + --tree filter
+    out_f64 = tmp_path / "f64_out"
+    res64 = export(
+        run_dir,
+        out_dir=out_f64,
+        trees=["reco"],
+        float32=False,
+        query_lsf=False,
+    )
+    assert res64["trees"] == ["reco"]
+    df_reco64 = pd.read_parquet(out_f64 / "reco")
+    assert df_reco64["p"].dtype == np.float64
+    assert df_reco64["a"].dtype == np.float64
+
+    # CLI export returns pure JSON
+    runner = CliRunner()
+    cli_res = runner.invoke(
+        app,
+        [
+            "export",
+            "--campaign",
+            str(campaign),
+            "--overwrite",
+            "--no-bjobs",
+        ],
+    )
+    assert cli_res.exit_code == 0, cli_res.output
+    payload = json.loads(cli_res.stdout)
+    assert payload["ok"]
+    assert payload["files_written"] == 8

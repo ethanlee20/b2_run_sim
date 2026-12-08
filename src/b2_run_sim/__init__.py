@@ -1,6 +1,7 @@
 """Deterministic Belle II campaign executor for humans and LLM agents."""
 
 from .api import (
+    export,
     plan,
     poll,
     report,
@@ -36,6 +37,7 @@ __all__ = [
     "submit",
     "poll",
     "report",
+    "export",
     "retry_failed",
     "resolve_run_dir",
 ]
