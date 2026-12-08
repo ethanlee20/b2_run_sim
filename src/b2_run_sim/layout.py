@@ -1,0 +1,262 @@
+from __future__ import annotations
+
+import csv
+import shutil
+from pathlib import Path
+from random import Random
+
+import yaml
+
+from .model import (
+    Campaign,
+    FilePaths,
+    JobRecord,
+    JobState,
+    RunStatus,
+    Trial,
+    load_campaign_from_run,
+    load_trial,
+    make_trials,
+    save_status,
+    save_trial,
+)
+from .util import linspace, product_combine
+
+
+def sample_parameters(campaign: Campaign) -> list[dict[str, float]]:
+    if campaign.sampling_type == "grid":
+        per_param = {
+            name: linspace(*campaign.parameter_bounds[name], count)
+            for name, count in campaign.parameter_grid_counts.items()
+        }
+        if per_param.keys() != campaign.parameter_bounds.keys():
+            raise ValueError(
+                "parameter_grid_counts keys must match parameter_bounds"
+            )
+        return product_combine(per_param)
+    if campaign.seed is None:
+        raise ValueError("random sampling requires a seed")
+    rng = Random(campaign.seed)
+    return [
+        {
+            name: rng.uniform(*bounds)
+            for name, bounds in campaign.parameter_bounds.items()
+        }
+        for _ in range(campaign.num_trials)
+    ]
+
+
+def write_parameters_csv(path: Path | str, trials: list[Trial]) -> None:
+    path = Path(path)
+    if not trials:
+        path.write_text("", encoding="utf-8")
+        return
+    param_names = sorted(trials[0].parameter_values)
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=["trial_num", "num_events", *param_names],
+        )
+        writer.writeheader()
+        for trial in trials:
+            writer.writerow(
+                {
+                    "trial_num": trial.trial_num,
+                    "num_events": trial.num_events,
+                    **trial.parameter_values,
+                }
+            )
+
+
+def trial_dirs(run_dir: Path | str) -> list[Path]:
+    run_dir = Path(run_dir)
+    dirs = [
+        child
+        for child in run_dir.iterdir()
+        if child.is_dir() and child.name.isdigit()
+    ]
+    return sorted(dirs, key=lambda p: int(p.name))
+
+
+def setup_campaign(campaign: Campaign, *, exist_ok: bool = False) -> Path:
+    campaign = campaign.with_provenance()
+    run_dir = campaign.run_dir
+    paths = FilePaths(run_dir)
+
+    if run_dir.exists():
+        if not exist_ok:
+            raise FileExistsError(
+                f"Run directory already exists: {run_dir}."
+                " Pass exist_ok=True to reuse an identical layout."
+            )
+        if not paths.campaign.is_file():
+            raise FileExistsError(
+                f"Run directory exists without campaign.yaml: {run_dir}"
+            )
+        existing = load_campaign_from_run(run_dir)
+        if existing.identity() != campaign.identity():
+            raise FileExistsError(
+                f"Run directory exists with different campaign: {run_dir}"
+            )
+        return run_dir
+
+    run_dir.mkdir(parents=True, exist_ok=False)
+    with open(paths.campaign, "w", encoding="utf-8") as f:
+        yaml.safe_dump(
+            campaign.to_yaml_dict(absolute_paths=True),
+            f,
+            sort_keys=False,
+        )
+    shutil.copy2(campaign.template_dec_path, run_dir / "template.dec")
+
+    trials = make_trials(campaign, sample_parameters(campaign))
+    for trial in trials:
+        trial_dir = run_dir / str(trial.trial_num)
+        trial_dir.mkdir()
+        save_trial(trial, trial_dir)
+    write_parameters_csv(paths.parameters, trials)
+    save_status(
+        RunStatus(
+            state="ready",
+            run_dir=str(run_dir),
+            trials_total=campaign.num_trials,
+            trials_ready=campaign.num_trials,
+            jobs_total=campaign.jobs_total,
+            jobs_ready=campaign.jobs_total,
+            message="run directory created",
+        ),
+        run_dir,
+    )
+    return run_dir
+
+
+def _read_exit_code(path: Path) -> int | None:
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8").strip()
+    if text == "":
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def refresh_job(trial_dir: Path | str, job: JobRecord) -> JobRecord:
+    paths = FilePaths(trial_dir)
+    recon = paths.recon(job.subtrial)
+    exit_code = _read_exit_code(paths.exit_code(job.subtrial))
+    job.exit_code = exit_code
+    job.log_path = str(paths.log(job.subtrial))
+
+    if recon.is_file() and (exit_code is None or exit_code == 0):
+        job.state = "complete"
+        job.error = None
+        return job
+    if exit_code is not None and exit_code != 0:
+        job.state = "failed"
+        job.error = f"wrapper exit code {exit_code}"
+        return job
+    if job.job_id is not None:
+        if job.state == "ready":
+            job.state = "submitted"
+        elif job.state not in ("failed", "complete"):
+            job.state = "running"
+        return job
+    if job.state not in ("complete", "failed", "submitted", "running"):
+        job.state = "ready"
+    return job
+
+
+def refresh_trial(trial_dir: Path | str) -> Trial:
+    trial_dir = Path(trial_dir)
+    trial = load_trial(trial_dir)
+    for job in trial.jobs:
+        refresh_job(trial_dir, job)
+    save_trial(trial, trial_dir)
+    return trial
+
+
+def _trial_state(trial: Trial) -> JobState:
+    states = {job.state for job in trial.jobs}
+    if states == {"complete"}:
+        return "complete"
+    if "failed" in states:
+        return "failed"
+    if "running" in states:
+        return "running"
+    if "submitted" in states:
+        return "submitted"
+    return "ready"
+
+
+def refresh_status(run_dir: Path | str) -> RunStatus:
+    run_dir = Path(run_dir)
+    campaign = load_campaign_from_run(run_dir)
+    trials = [refresh_trial(d) for d in trial_dirs(run_dir)]
+
+    trial_counts = {s: 0 for s in (
+        "ready", "submitted", "running", "failed", "complete"
+    )}
+    job_counts = {s: 0 for s in trial_counts}
+    for trial in trials:
+        trial_counts[_trial_state(trial)] += 1
+        for job in trial.jobs:
+            job_counts[job.state] += 1
+
+    if trial_counts["failed"]:
+        state: JobState = "failed"
+        message = "one or more trials failed"
+    elif trial_counts["complete"] == campaign.num_trials and trials:
+        state = "complete"
+        message = "all trials complete"
+    elif trial_counts["running"]:
+        state = "running"
+        message = "jobs running"
+    elif trial_counts["submitted"]:
+        state = "submitted"
+        message = "jobs submitted"
+    else:
+        state = "ready"
+        message = "ready to submit"
+
+    status = RunStatus(
+        state=state,
+        run_dir=str(run_dir),
+        trials_total=campaign.num_trials,
+        trials_complete=trial_counts["complete"],
+        trials_failed=trial_counts["failed"],
+        trials_running=trial_counts["running"],
+        trials_submitted=trial_counts["submitted"],
+        trials_ready=trial_counts["ready"],
+        jobs_total=campaign.jobs_total,
+        jobs_complete=job_counts["complete"],
+        jobs_failed=job_counts["failed"],
+        jobs_running=job_counts["running"],
+        jobs_submitted=job_counts["submitted"],
+        jobs_ready=job_counts["ready"],
+        message=message,
+    )
+    save_status(status, run_dir)
+    return status
+
+
+def report_run(run_dir: Path | str) -> dict:
+    status = refresh_status(run_dir)
+    failed = []
+    for trial_dir in trial_dirs(run_dir):
+        trial = load_trial(trial_dir)
+        for job in trial.jobs:
+            if job.state == "failed":
+                failed.append(
+                    {
+                        "trial_num": trial.trial_num,
+                        "subtrial": job.subtrial,
+                        "job_id": job.job_id,
+                        "exit_code": job.exit_code,
+                        "log_path": job.log_path,
+                        "error": job.error,
+                        "retries": job.retries,
+                    }
+                )
+    return {"status": status.__dict__, "failed_jobs": failed}

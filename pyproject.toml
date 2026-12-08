@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "b2_run_sim"
-version = "0.1.0"
+version = "0.2.0"
 authors = [
   { name="Ethan Lee", email="elee20@hawaii.edu" },
 ]

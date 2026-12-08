@@ -4,9 +4,9 @@ import json
 
 import click
 
-from . import workflow
+from . import api
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 def _emit(payload: dict, *, exit_code: int = 0) -> None:
@@ -30,14 +30,14 @@ def main() -> None:
 @click.argument("campaign", type=click.Path(exists=True, dir_okay=False))
 def validate_cmd(campaign: str) -> None:
     """Validate a campaign YAML file."""
-    _fail_if_needed(workflow.validate(campaign))
+    _fail_if_needed(api.validate(campaign))
 
 
 @main.command("plan")
 @click.argument("campaign", type=click.Path(exists=True, dir_okay=False))
 def plan_cmd(campaign: str) -> None:
     """Show what a campaign would create (no side effects)."""
-    payload = workflow.plan(campaign)
+    payload = api.plan(campaign)
     _emit(payload, exit_code=0 if payload.get("ok") else 1)
 
 
@@ -51,7 +51,7 @@ def plan_cmd(campaign: str) -> None:
 def setup_cmd(campaign: str, exist_ok: bool) -> None:
     """Create run/trial directories, metadata, and parameter manifest."""
     try:
-        payload = workflow.setup(campaign, exist_ok=exist_ok)
+        payload = api.setup(campaign, exist_ok=exist_ok)
     except FileExistsError as exc:
         _emit({"ok": False, "issues": [str(exc)]}, exit_code=1)
     _fail_if_needed(payload)
@@ -71,7 +71,13 @@ def setup_cmd(campaign: str, exist_ok: bool) -> None:
     help="Required together with --no-dry-run to submit.",
 )
 @click.option(
-    "--submitter",
+    "--failed",
+    "only_failed",
+    is_flag=True,
+    help="Only re-queue failed jobs.",
+)
+@click.option(
+    "--backend",
     type=click.Choice(["lsf", "local"]),
     default="lsf",
     show_default=True,
@@ -81,16 +87,18 @@ def submit_cmd(
     campaign: str,
     dry_run: bool,
     yes: bool,
-    submitter: str,
+    only_failed: bool,
+    backend: str,
     quiet: bool,
 ) -> None:
     """Submit ready/failed jobs (dry-run by default)."""
     try:
-        payload = workflow.submit(
+        payload = api.submit(
             campaign,
             dry_run=dry_run,
             yes=yes,
-            submitter=submitter,
+            only_failed=only_failed,
+            backend=backend,
             verbose=not quiet,
         )
     except RuntimeError as exc:
@@ -108,10 +116,10 @@ def submit_cmd(
 def poll_cmd(run_dir: str | None, campaign: str | None) -> None:
     """Refresh job ledger and print aggregate status."""
     try:
-        resolved = workflow.resolve_run_dir(run_dir, campaign)
+        resolved = api.resolve_run_dir(run_dir, campaign)
     except ValueError as exc:
         _emit({"ok": False, "issues": [str(exc)]}, exit_code=1)
-    _fail_if_needed(workflow.poll(resolved))
+    _fail_if_needed(api.poll(resolved))
 
 
 @main.command("report")
@@ -123,42 +131,10 @@ def poll_cmd(run_dir: str | None, campaign: str | None) -> None:
 def report_cmd(run_dir: str | None, campaign: str | None) -> None:
     """Print status plus failed-job details."""
     try:
-        resolved = workflow.resolve_run_dir(run_dir, campaign)
+        resolved = api.resolve_run_dir(run_dir, campaign)
     except ValueError as exc:
         _emit({"ok": False, "issues": [str(exc)]}, exit_code=1)
-    _fail_if_needed(workflow.report(resolved))
-
-
-@main.command("retry-failed")
-@click.argument("campaign", type=click.Path(exists=True, dir_okay=False))
-@click.option("--dry-run/--no-dry-run", default=True, show_default=True)
-@click.option("--yes", is_flag=True)
-@click.option(
-    "--submitter",
-    type=click.Choice(["lsf", "local"]),
-    default="lsf",
-    show_default=True,
-)
-@click.option("--quiet", is_flag=True)
-def retry_failed_cmd(
-    campaign: str,
-    dry_run: bool,
-    yes: bool,
-    submitter: str,
-    quiet: bool,
-) -> None:
-    """Re-queue only failed jobs."""
-    try:
-        payload = workflow.retry_failed(
-            campaign,
-            dry_run=dry_run,
-            yes=yes,
-            submitter=submitter,
-            verbose=not quiet,
-        )
-    except RuntimeError as exc:
-        _emit({"ok": False, "issues": [str(exc)]}, exit_code=1)
-    _fail_if_needed(payload)
+    _fail_if_needed(api.report(resolved))
 
 
 if __name__ == "__main__":
