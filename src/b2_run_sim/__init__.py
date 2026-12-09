@@ -13,6 +13,7 @@ from .api import (
 )
 from .model import (
     Campaign,
+    CCDConfig,
     Interval,
     JobRecord,
     RunPaths,
@@ -24,6 +25,7 @@ from .model import (
 
 __all__ = [
     "Campaign",
+    "CCDConfig",
     "Interval",
     "JobRecord",
     "RunPaths",

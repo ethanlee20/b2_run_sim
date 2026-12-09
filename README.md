@@ -52,16 +52,21 @@ total_num_events: 1000       # must divide evenly by num_trials * num_subtrials_
 num_trials: 5
 num_subtrials_per_trial: 1
 
-sampling_type: grid          # "grid" or "random"
-seed: 42                     # required for "random"; optional for "grid"
+sampling_type: grid          # "grid", "random", or "ccd" (weighted face-centered CCD)
+seed: 42                     # required for "random" and weighted "ccd"; optional for "grid"
 parameter_bounds:
   dC_7: [0, 0]               # [left, right] with left <= right
   dC_9: [-2, 1]
   dC_10: [0, 0]
-parameter_grid_counts:       # required for "grid" (product == num_trials); omit for "random"
+parameter_grid_counts:       # required for "grid" (product == num_trials); omit otherwise
   dC_7: 1
   dC_9: 5
   dC_10: 1
+# ccd:                       # optional for "ccd" (defaults shown); omit otherwise
+#   corner_weight: 1         # trials per factorial corner (+-1, ..., +-1)
+#   face_weight: 4           # trials per axial face center (+-1 on one varying axis)
+#   center_weight: 8         # trials at the midpoint of all varying axes
+#   half_fraction: false     # true uses 2^(d-1) Resolution V+ corners (requires d >= 5)
 
 # Optional (defaults shown)
 queue: l

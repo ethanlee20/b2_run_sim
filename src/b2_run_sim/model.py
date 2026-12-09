@@ -24,7 +24,7 @@ from pydantic import (
 
 JOB_STATES = ("ready", "submitted", "running", "failed", "complete")
 JobState = Literal["ready", "submitted", "running", "failed", "complete"]
-SamplingType = Literal["grid", "random"]
+SamplingType = Literal["grid", "random", "ccd"]
 Backend = Literal["lsf", "local"]
 
 PARAM_PATTERN = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -186,6 +186,17 @@ class Interval(BaseModel):
         yield self.right
 
 
+class CCDConfig(BaseModel):
+    """Weights and fraction option for face-centered CCD sampling."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    corner_weight: PositiveInt = 1
+    face_weight: PositiveInt = 4
+    center_weight: PositiveInt = 8
+    half_fraction: bool = False
+
+
 class JobRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -305,6 +316,7 @@ class Campaign(BaseModel):
     parameter_bounds: dict[str, Interval]
     sampling_type: SamplingType
     parameter_grid_counts: dict[str, PositiveInt] | None = None
+    ccd: CCDConfig | None = None
     seed: int | None = None
     queue: str = "l"
     keep_sim: bool = False
@@ -340,14 +352,20 @@ class Campaign(BaseModel):
                 f" exceeding max_jobs={self.max_jobs}"
             )
 
+        if (
+            self.sampling_type != "grid"
+            and self.parameter_grid_counts is not None
+        ):
+            raise ValueError(
+                "parameter_grid_counts is only valid for grid sampling"
+            )
+        if self.sampling_type != "ccd" and self.ccd is not None:
+            raise ValueError("ccd is only valid for ccd sampling")
+
         if self.sampling_type == "random":
-            if self.parameter_grid_counts is not None:
-                raise ValueError(
-                    "parameter_grid_counts is only valid for grid sampling"
-                )
             if self.seed is None:
                 raise ValueError("random sampling requires a seed")
-        else:
+        elif self.sampling_type == "grid":
             counts = self.parameter_grid_counts
             if counts is None:
                 raise ValueError("grid sampling requires parameter_grid_counts")
@@ -365,6 +383,41 @@ class Campaign(BaseModel):
             if prod(counts.values()) != self.num_trials:
                 raise ValueError(
                     "num_trials must equal product of parameter_grid_counts"
+                )
+        else:
+            if self.ccd is None:
+                object.__setattr__(self, "ccd", CCDConfig())
+            cfg = self.ccd
+            assert cfg is not None
+            active_dim = sum(
+                1 for b in self.parameter_bounds.values() if b.left < b.right
+            )
+            if active_dim < 2:
+                raise ValueError(
+                    "ccd sampling requires at least 2 varying parameters"
+                )
+            if cfg.half_fraction and active_dim < 5:
+                raise ValueError(
+                    "ccd half_fraction requires at least 5 varying parameters"
+                )
+            max_w = max(cfg.corner_weight, cfg.face_weight, cfg.center_weight)
+            if self.seed is None and max_w > 1:
+                raise ValueError(
+                    "weighted ccd sampling requires a seed for distinct"
+                    " per-trial RNG seeds"
+                )
+            n_corners = (
+                2 ** (active_dim - 1) if cfg.half_fraction else 2**active_dim
+            )
+            expected_trials = (
+                cfg.corner_weight * n_corners
+                + cfg.face_weight * (2 * active_dim)
+                + cfg.center_weight
+            )
+            if self.num_trials != expected_trials:
+                raise ValueError(
+                    f"num_trials ({self.num_trials}) must equal"
+                    f" CCD trial count ({expected_trials})"
                 )
         return self
 
@@ -442,6 +495,7 @@ class Campaign(BaseModel):
                 "seed",
                 "parameter_bounds",
                 "parameter_grid_counts",
+                "ccd",
                 "decay_template_hash",
                 "sim_steer_hash",
                 "recon_steer_hash",

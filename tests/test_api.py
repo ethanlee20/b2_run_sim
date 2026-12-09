@@ -12,6 +12,7 @@ from typer.testing import CliRunner
 
 from b2_run_sim import (
     Campaign,
+    CCDConfig,
     Interval,
     Trial,
     TrialPaths,
@@ -498,3 +499,234 @@ def test_export_root_to_parquet(tmp_path: Path):
     payload = json.loads(cli_res.stdout)
     assert payload["ok"]
     assert payload["files_written"] == 8
+
+
+def _write_ccd_campaign(
+    root: Path,
+    bounds: dict[str, list[float]],
+    overrides: dict | None = None,
+) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "steer_sim.py").write_text("print('sim')\n", encoding="utf-8")
+    (root / "steer_recon.py").write_text("print('recon')\n", encoding="utf-8")
+    placeholders = " ".join(f"{{{k}}}" for k in bounds)
+    (root / "dec.dec").write_text(
+        f"Decay X\n1.0 Y Z {placeholders};\nEnddecay\n",
+        encoding="utf-8",
+    )
+    data: dict = {
+        "split": "train",
+        "parent_dir": "data",
+        "sim_steer": "steer_sim.py",
+        "recon_steer": "steer_recon.py",
+        "template_dec": "dec.dec",
+        "seed": 1000,
+        "max_jobs": 500,
+        "total_num_events": 240,
+        "num_trials": 120,
+        "num_subtrials_per_trial": 2,
+        "sampling_type": "ccd",
+        "parameter_bounds": bounds,
+        "queue": "l",
+        "keep_sim": False,
+    }
+    if overrides:
+        data.update(overrides)
+    path = root / "campaign.yaml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def _quadratic_rank(
+    rows: list[dict[str, float]],
+    bounds: dict[str, list[float]],
+    active: list[str],
+) -> int:
+    import numpy as np
+
+    scaled = np.array(
+        [
+            [
+                (r[k] - 0.5 * (bounds[k][0] + bounds[k][1]))
+                / (0.5 * (bounds[k][1] - bounds[k][0]))
+                for k in active
+            ]
+            for r in rows
+        ],
+        dtype=np.float64,
+    )
+    cols = [np.ones(len(rows))] + [scaled[:, i] for i in range(len(active))]
+    for i in range(len(active)):
+        for j in range(i, len(active)):
+            cols.append(scaled[:, i] * scaled[:, j])
+    return int(np.linalg.matrix_rank(np.column_stack(cols)))
+
+
+def test_ccd_sampling_weights_fixed_params_and_rank(tmp_path: Path):
+    from collections import Counter
+
+    bounds = {
+        "dC_7": [-0.1, 0.1],
+        "dC_9": [-2.0, 1.0],
+        "dC_10": [-1.5, 1.5],
+        "dC_7p": [-0.1, 0.1],
+        "dC_9p": [-1.5, 1.5],
+        "dC_10p": [-1.5, 1.5],
+        "fixed": [3.0, 3.0],
+    }
+    active = ["dC_7", "dC_9", "dC_10", "dC_7p", "dC_9p", "dC_10p"]
+
+    # Default omitted ccd block uses (1, 4, 8, half_fraction=False) -> 120 trials
+    c_path = _write_ccd_campaign(tmp_path / "full", bounds)
+    assert validate(c_path)["ok"]
+    planned = plan(c_path)
+    assert planned["ok"]
+    assert planned["ccd"] == CCDConfig().model_dump()
+
+    run_dir = Path(setup(c_path)["run_dir"])
+    trials = [Trial.load(run_dir / str(i)) for i in range(120)]
+    rows = [t.parameter_values for t in trials]
+
+    # Fixed param untouched; exact multiplicities 64x1, 12x4, 1x8
+    assert all(r["fixed"] == 3.0 for r in rows)
+    counts = Counter(tuple(r[k] for k in active) for r in rows)
+    assert len(counts) == 77
+    assert Counter(counts.values()) == {1: 64, 4: 12, 8: 1}
+
+    # All 240 job RNG seeds are strictly distinct
+    seeds = [j.seed for t in trials for j in t.jobs]
+    assert len(set(seeds)) == 240
+
+    # Full quadratic rank (28 monomials in 6D)
+    assert _quadratic_rank(rows, bounds, active) == 28
+
+    # Explicit default ccd matches identity; changing weights detects drift
+    explicit = _write_ccd_campaign(
+        tmp_path / "full",
+        bounds,
+        {"ccd": CCDConfig().model_dump()},
+    )
+    assert setup(explicit, exist_ok=True)["ok"]
+    drifted = _write_ccd_campaign(
+        tmp_path / "full",
+        bounds,
+        {
+            "num_trials": 100,
+            "total_num_events": 200,
+            "ccd": {
+                "corner_weight": 1,
+                "face_weight": 2,
+                "center_weight": 12,
+                "half_fraction": False,
+            },
+        },
+    )
+    with pytest.raises(FileExistsError):
+        setup(drifted, exist_ok=True)
+
+    # Half-fraction 6D CCD: 32*1 + 12*2 + 4 = 60 trials, 45 unique, full rank 28
+    hf_path = _write_ccd_campaign(
+        tmp_path / "half",
+        bounds,
+        {
+            "num_trials": 60,
+            "total_num_events": 120,
+            "ccd": {
+                "corner_weight": 1,
+                "face_weight": 2,
+                "center_weight": 4,
+                "half_fraction": True,
+            },
+        },
+    )
+    assert validate(hf_path)["ok"]
+    hf_dir = Path(setup(hf_path)["run_dir"])
+    hf_rows = [Trial.load(hf_dir / str(i)).parameter_values for i in range(60)]
+    hf_counts = Counter(tuple(r[k] for k in active) for r in hf_rows)
+    assert len(hf_counts) == 45
+    assert Counter(hf_counts.values()) == {1: 32, 2: 12, 4: 1}
+    assert _quadratic_rank(hf_rows, bounds, active) == 28
+
+
+@pytest.mark.parametrize(
+    ("bounds", "overrides"),
+    [
+        # ccd block disallowed on non-ccd sampling
+        (
+            {"a": [0, 1], "b": [0, 1]},
+            {
+                "sampling_type": "random",
+                "num_trials": 2,
+                "total_num_events": 4,
+                "ccd": {"corner_weight": 1},
+            },
+        ),
+        # parameter_grid_counts disallowed on ccd
+        (
+            {"a": [0, 1], "b": [0, 1]},
+            {
+                "num_trials": 28,
+                "total_num_events": 56,
+                "parameter_grid_counts": {"a": 2, "b": 2},
+            },
+        ),
+        # Wrong num_trials (2D default CCD expects 4*1 + 4*4 + 8 = 28)
+        (
+            {"a": [0, 1], "b": [0, 1]},
+            {"num_trials": 20, "total_num_events": 40},
+        ),
+        # Fewer than 2 varying parameters
+        (
+            {"a": [0, 1], "b": [0, 0]},
+            {"num_trials": 10, "total_num_events": 20},
+        ),
+        # half_fraction requires d >= 5
+        (
+            {"a": [0, 1], "b": [0, 1], "c": [0, 1], "d": [0, 1]},
+            {
+                "num_trials": 48,
+                "total_num_events": 96,
+                "ccd": {
+                    "corner_weight": 1,
+                    "face_weight": 4,
+                    "center_weight": 8,
+                    "half_fraction": True,
+                },
+            },
+        ),
+        # Weighted CCD requires seed
+        (
+            {"a": [0, 1], "b": [0, 1]},
+            {"num_trials": 28, "total_num_events": 56, "seed": None},
+        ),
+    ],
+)
+def test_ccd_validation_rejects_invalid_configs(
+    tmp_path: Path, bounds: dict[str, list[float]], overrides: dict
+):
+    campaign = _write_ccd_campaign(tmp_path, bounds, overrides)
+    assert not validate(campaign)["ok"]
+    assert not plan(campaign)["ok"]
+
+
+def test_unweighted_ccd_allows_no_seed(tmp_path: Path):
+    bounds = {"a": [-1, 1], "b": [-1, 1]}
+    campaign = _write_ccd_campaign(
+        tmp_path,
+        bounds,
+        {
+            "seed": None,
+            "num_trials": 9,
+            "num_subtrials_per_trial": 1,
+            "total_num_events": 18,
+            "ccd": {
+                "corner_weight": 1,
+                "face_weight": 1,
+                "center_weight": 1,
+                "half_fraction": False,
+            },
+        },
+    )
+    assert validate(campaign)["ok"]
+    run_dir = Path(setup(campaign)["run_dir"])
+    assert len(list(run_dir.glob("[0-9]*"))) == 9

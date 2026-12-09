@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import csv
 import io
+import itertools
+import math
 import shutil
 import sys
 from pathlib import Path
@@ -14,6 +16,7 @@ from pydantic import ValidationError
 from .model import (
     Backend,
     Campaign,
+    CCDConfig,
     JobRecord,
     RunPaths,
     Trial,
@@ -24,6 +27,32 @@ from .model import (
     tail_lines,
 )
 from .runner import refresh_run, submit_job, write_wrapper
+
+
+def _sample_ccd(campaign: Campaign) -> list[dict[str, float]]:
+    cfg = campaign.ccd or CCDConfig()
+    bounds = campaign.parameter_bounds
+    active = [n for n, b in bounds.items() if b.left < b.right]
+    center = {n: 0.5 * (b.left + b.right) for n, b in bounds.items()}
+
+    rows: list[dict[str, float]] = []
+
+    for signs in itertools.product((-1, 1), repeat=len(active)):
+        if cfg.half_fraction and math.prod(signs) != 1:
+            continue
+        point = dict(center)
+        for name, s in zip(active, signs):
+            point[name] = bounds[name].left if s < 0 else bounds[name].right
+        rows.extend(dict(point) for _ in range(cfg.corner_weight))
+
+    for name in active:
+        for edge in (bounds[name].left, bounds[name].right):
+            point = dict(center)
+            point[name] = edge
+            rows.extend(dict(point) for _ in range(cfg.face_weight))
+
+    rows.extend(dict(center) for _ in range(cfg.center_weight))
+    return rows
 
 
 def sample_parameters(campaign: Campaign) -> list[dict[str, float]]:
@@ -42,6 +71,9 @@ def sample_parameters(campaign: Campaign) -> list[dict[str, float]]:
             [g.ravel() for g in np.meshgrid(*axes, indexing="ij")]
         )
         return [dict(zip(names, row.tolist())) for row in stacked]
+
+    if campaign.sampling_type == "ccd":
+        return _sample_ccd(campaign)
 
     rng = np.random.default_rng(campaign.seed)
     lows = [campaign.parameter_bounds[n].left for n in names]
