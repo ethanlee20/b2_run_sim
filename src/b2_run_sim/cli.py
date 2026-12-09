@@ -8,7 +8,7 @@ import yaml
 from pydantic import ValidationError
 
 from . import api
-from .model import Backend, format_error
+from .model import Backend, ParquetCompression, format_error
 
 try:
     __version__ = version("b2_run_sim")
@@ -142,7 +142,20 @@ def export_cmd(
     campaign: CampaignOpt = None,
     out_dir: Path | None = None,
     tree: Annotated[list[str] | None, typer.Option("--tree")] = None,
+    column: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--column",
+            "-c",
+            help=(
+                "ROOT branch name or glob (repeatable or comma-separated);"
+                " metadata/parameter columns are always included."
+            ),
+        ),
+    ] = None,
     float32: bool = True,
+    compression: ParquetCompression = "snappy",
+    merge: bool = False,
     allow_incomplete: bool = False,
     overwrite: bool = False,
     bjobs: bool = True,
@@ -153,7 +166,10 @@ def export_cmd(
             api.resolve_run_dir(run_dir, campaign),
             out_dir=out_dir,
             trees=tree,
+            columns=column,
             float32=float32,
+            compression=compression,
+            merge=merge,
             allow_incomplete=allow_incomplete,
             overwrite=overwrite,
             query_lsf=bjobs,

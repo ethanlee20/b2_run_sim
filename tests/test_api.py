@@ -501,6 +501,140 @@ def test_export_root_to_parquet(tmp_path: Path):
     assert payload["files_written"] == 8
 
 
+def test_export_columns_compression_and_merge(tmp_path: Path):
+    import numpy as np
+    import pandas as pd
+    import pyarrow.parquet as pq
+
+    campaign = write_campaign(tmp_path)
+    run_dir = Path(setup(campaign)["run_dir"])
+    _write_fake_recon_roots(run_dir)
+
+    # Column selection (exact + comma-separated + glob) + zstd + merge
+    merged_dir = tmp_path / "merged_gen"
+    res = export(
+        run_dir,
+        out_dir=merged_dir,
+        trees=["gen"],
+        columns=["PDG,M", "M*"],
+        compression="zstd",
+        merge=True,
+        query_lsf=False,
+    )
+    assert res["ok"], res
+    assert res["files_written"] == 1
+    assert res["rows_written"] == {"gen": 8}
+    assert res["columns"] == ["PDG", "M", "M*"]
+    assert res["compression"] == "zstd"
+    assert res["merge"] is True
+    merged_file = merged_dir / "gen.parquet"
+    assert merged_file.is_file()
+    assert list(merged_dir.glob("*.tmp.*")) == []
+
+    # Metadata/parameter columns are always kept; unselected branch dropped
+    df = pd.read_parquet(merged_file)
+    assert list(df.columns) == ["PDG", "M", "trial_num", "subtrial", "a", "b"]
+    assert "__eventType__" not in df.columns
+    assert len(df) == 8
+    assert df["M"].dtype == np.float32
+    assert df["PDG"].dtype == np.int32
+
+    # Codec is ZSTD and predicate pushdown works on merged row groups
+    with pq.ParquetFile(merged_file) as pf:
+        assert pf.metadata.num_row_groups == 4
+        assert pf.metadata.row_group(0).column(0).compression == "ZSTD"
+    df_t1 = pd.read_parquet(merged_file, filters=[("trial_num", "==", 1)])
+    assert len(df_t1) == 4
+    assert set(df_t1["trial_num"]) == {1}
+
+    # Existing merged file requires overwrite=True
+    with pytest.raises(FileExistsError):
+        export(
+            run_dir,
+            out_dir=merged_dir,
+            trees=["gen"],
+            columns=["PDG"],
+            merge=True,
+            query_lsf=False,
+        )
+
+    # Merge handles 0-row subtrial (reco trial 1 subtrial 1) and compression=none
+    merged_all = tmp_path / "merged_all"
+    res_all = export(
+        run_dir,
+        out_dir=merged_all,
+        compression="none",
+        merge=True,
+        query_lsf=False,
+    )
+    assert res_all["ok"]
+    assert res_all["files_written"] == 2
+    assert res_all["rows_written"] == {"gen": 8, "reco": 3}
+    df_reco = pd.read_parquet(merged_all / "reco.parquet")
+    assert len(df_reco) == 3
+    with pq.ParquetFile(merged_all / "reco.parquet") as pf_reco:
+        assert (
+            pf_reco.metadata.row_group(0).column(0).compression
+            == "UNCOMPRESSED"
+        )
+
+    # Invalid column / empty column / invalid compression raise ValueError
+    with pytest.raises(ValueError, match="Column\\(s\\) not found"):
+        export(
+            run_dir,
+            out_dir=tmp_path / "bad_col",
+            trees=["gen"],
+            columns=["does_not_exist"],
+            query_lsf=False,
+        )
+    with pytest.raises(ValueError, match="at least one branch"):
+        export(
+            run_dir,
+            out_dir=tmp_path / "empty_col",
+            trees=["gen"],
+            columns=[" , "],
+            query_lsf=False,
+        )
+    with pytest.raises(ValueError, match="Unsupported compression"):
+        export(
+            run_dir,
+            out_dir=tmp_path / "bad_codec",
+            compression="lz4",  # type: ignore[arg-type]
+            query_lsf=False,
+        )
+
+    # CLI flags: -c / --column, --compression, --merge, --overwrite
+    runner = CliRunner()
+    cli_res = runner.invoke(
+        app,
+        [
+            "export",
+            "--campaign",
+            str(campaign),
+            "--out-dir",
+            str(merged_dir),
+            "--tree",
+            "gen",
+            "-c",
+            "PDG",
+            "--column",
+            "M*",
+            "--compression",
+            "zstd",
+            "--merge",
+            "--overwrite",
+            "--no-bjobs",
+        ],
+    )
+    assert cli_res.exit_code == 0, cli_res.output
+    payload = json.loads(cli_res.stdout)
+    assert payload["ok"]
+    assert payload["files_written"] == 1
+    assert payload["compression"] == "zstd"
+    assert payload["merge"] is True
+    assert payload["columns"] == ["PDG", "M*"]
+
+
 def _write_ccd_campaign(
     root: Path,
     bounds: dict[str, list[float]],

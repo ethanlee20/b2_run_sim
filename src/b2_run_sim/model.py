@@ -26,6 +26,8 @@ JOB_STATES = ("ready", "submitted", "running", "failed", "complete")
 JobState = Literal["ready", "submitted", "running", "failed", "complete"]
 SamplingType = Literal["grid", "random", "ccd"]
 Backend = Literal["lsf", "local"]
+PARQUET_COMPRESSIONS = ("snappy", "zstd", "gzip", "none")
+ParquetCompression = Literal["snappy", "zstd", "gzip", "none"]
 
 PARAM_PATTERN = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
