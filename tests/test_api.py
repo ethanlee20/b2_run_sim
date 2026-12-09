@@ -401,6 +401,7 @@ def _write_fake_recon_roots(run_dir: Path) -> None:
                     {
                         "M": np.array([5.28, 5.27], dtype=np.float64),
                         "PDG": np.array([511, -511], dtype=np.int32),
+                        "__eventType__": ["signal", "signal"],
                     },
                 )
                 if trial_num == 1 and subtrial == 1:
@@ -440,6 +441,7 @@ def test_export_root_to_parquet(tmp_path: Path):
     assert len(df_gen) == 8
     assert df_gen["M"].dtype == np.float32
     assert df_gen["PDG"].dtype == np.int32
+    assert list(df_gen["__eventType__"]) == ["signal"] * 8
     assert df_gen["trial_num"].dtype == np.int32
     assert df_gen["subtrial"].dtype == np.int32
     assert df_gen["a"].dtype == np.float32

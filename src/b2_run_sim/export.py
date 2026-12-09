@@ -12,66 +12,77 @@ SKIP_TREES = frozenset({"persistent"})
 
 def _require_parquet_deps():
     try:
+        import awkward as ak
         import numpy as np
-        import pandas as pd
-        import pyarrow  # noqa: F401
+        import pyarrow as pa
+        import pyarrow.parquet as pq
         import uproot
     except ImportError as exc:
         raise RuntimeError(
             "Parquet export requires optional dependencies:"
             " pip install 'b2_run_sim[parquet]'"
         ) from exc
-    return np, pd, uproot
+    return ak, np, pa, pq, uproot
 
 
-def _write_parquet_atomic(df, path: Path) -> None:
+def _write_parquet_atomic(table, path: Path, pq) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     try:
-        df.to_parquet(tmp, index=False, engine="pyarrow")
+        pq.write_table(table, tmp)
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
 
 
-def _tree_to_dataframe(
+def _tree_to_table(
     tree,
     *,
     trial: Trial,
     subtrial: int,
     float32: bool,
+    ak,
     np,
-    pd,
+    pa,
 ):
-    df = tree.arrays(library="pd")
-    if not isinstance(df, pd.DataFrame):
+    table = ak.to_arrow_table(
+        tree.arrays(library="ak"),
+        extensionarray=False,
+    )
+    nested = [f.name for f in table.schema if pa.types.is_nested(f.type)]
+    if nested:
         raise ValueError(
-            f"Tree {tree.name!r} produced {type(df).__name__};"
-            " jagged branches are not supported"
+            f"Tree {tree.name!r} has nested/jagged branches: {nested}"
         )
-    df = df.copy()
+
     if float32:
-        for col in df.columns:
-            if df[col].dtype == np.float64:
-                df[col] = df[col].astype(np.float32)
+        cols = [
+            table.column(i).cast(pa.float32())
+            if pa.types.is_float64(field.type)
+            else table.column(i)
+            for i, field in enumerate(table.schema)
+        ]
+        table = pa.table(cols, names=table.column_names)
 
     param_dtype = np.float32 if float32 else np.float64
-    meta_cols: list[tuple[str, object]] = [
-        ("trial_num", np.int32(trial.trial_num)),
-        ("subtrial", np.int32(subtrial)),
+    meta_cols: list[tuple[str, object, object]] = [
+        ("trial_num", trial.trial_num, np.int32),
+        ("subtrial", subtrial, np.int32),
         *(
-            (name, param_dtype(val))
+            (name, val, param_dtype)
             for name, val in sorted(trial.parameter_values.items())
         ),
     ]
-    for col, val in meta_cols:
-        if col in df.columns:
+    existing = set(table.column_names)
+    for col, val, dtype in meta_cols:
+        if col in existing:
             raise ValueError(
                 f"Tree {tree.name!r} already has column {col!r}"
             )
-        df[col] = val
-    return df
+        arr = pa.array(np.full(table.num_rows, val, dtype=dtype))
+        table = table.append_column(col, arr)
+    return table
 
 
 def _select_trees(root_file, requested: list[str] | None) -> list[str]:
@@ -101,7 +112,7 @@ def export_run(
     overwrite: bool = False,
     query_lsf: bool = True,
 ) -> dict:
-    np, pd, uproot = _require_parquet_deps()
+    ak, np, pa, pq, uproot = _require_parquet_deps()
     run_paths = RunPaths(Path(run_dir))
     status = refresh_run(run_paths.root, query_lsf_queue=query_lsf)
     if not allow_incomplete and status.state != "complete":
@@ -148,16 +159,17 @@ def export_run(
                             f"Parquet file already exists: {out_file}."
                             " Pass overwrite=True / --overwrite to replace."
                         )
-                    df = _tree_to_dataframe(
+                    table = _tree_to_table(
                         root_file[tree_name],
                         trial=trial,
                         subtrial=job.subtrial,
                         float32=float32,
+                        ak=ak,
                         np=np,
-                        pd=pd,
+                        pa=pa,
                     )
-                    _write_parquet_atomic(df, out_file)
-                    rows_by_tree[tree_name] += len(df)
+                    _write_parquet_atomic(table, out_file, pq)
+                    rows_by_tree[tree_name] += table.num_rows
                     files.append(str(out_file))
 
     if not files:

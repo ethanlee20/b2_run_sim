@@ -28,7 +28,6 @@ license-files = ["LICEN[CS]E*"]
 parquet = [
   "uproot>=5.0",
   "pyarrow>=15.0",
-  "pandas>=2.0",
 ]
 dev = [
   "pytest>=8.0",
