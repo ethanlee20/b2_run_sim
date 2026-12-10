@@ -11,6 +11,12 @@ from .api import (
     submit,
     validate,
 )
+from .gate import (
+    GateConfig,
+    gate_add_profile,
+    gate_dispatch,
+    gate_init,
+)
 from .model import (
     Campaign,
     CCDConfig,
@@ -26,6 +32,7 @@ from .model import (
 __all__ = [
     "Campaign",
     "CCDConfig",
+    "GateConfig",
     "Interval",
     "JobRecord",
     "RunPaths",
@@ -42,4 +49,7 @@ __all__ = [
     "export",
     "retry_failed",
     "resolve_run_dir",
+    "gate_init",
+    "gate_add_profile",
+    "gate_dispatch",
 ]

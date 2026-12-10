@@ -99,6 +99,10 @@ Jobs transition through `ready` → `submitted` → `running` → `complete` | `
 - **JSON responses:** every command returns `{"ok": true|false, ...}` (`"issues": [...]` on error). `poll` and `report` include `status` (`state`, `trials`, and `jobs` counts per state); `report` also includes `failed_jobs` with `error`, `retries`, `log_path`, and `log_tail`.
 - **Parquet export (`[parquet]` extra):** `b2-run-sim export` converts each completed `recon_<i>.root` file's data `TTree`s (skipping `persistent` by default; filter with `--tree`) into `<out_dir>/<tree>/trial_<t>/subtrial_<i>.parquet` (default `<out_dir>` = `<run_dir>/parquet`), adding `trial_num`, `subtrial`, and parameter columns and casting `float64` → `float32` (`--no-float32` keeps `float64`). Filter ROOT branches before reading with repeatable or comma-separated `--column`/`-c` names or globs (metadata/parameter columns are always included), choose `--compression` (`snappy`, `zstd`, `gzip`, `none`), and pass `--merge` to stream all trials into a single `<out_dir>/<tree>.parquet` per tree. Load partitioned outputs with `pd.read_parquet("<out_dir>/<tree>")` (`--allow-incomplete`, `--overwrite`).
 
+## Restricted SSH AI Gate
+
+To allow an AI agent to run autonomous MC campaigns over SSH without shell access, arbitrary code execution, or access outside a dedicated work directory, use the built-in forced-command gate (`b2-run-sim gate`). See [`docs/ai_gate.md`](docs/ai_gate.md).
+
 ## Python API
 
 ```python

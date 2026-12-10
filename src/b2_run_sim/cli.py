@@ -7,7 +7,7 @@ import typer
 import yaml
 from pydantic import ValidationError
 
-from . import api
+from . import api, gate
 from .model import Backend, ParquetCompression, format_error
 
 try:
@@ -175,6 +175,80 @@ def export_cmd(
             query_lsf=bjobs,
         )
     )
+
+
+gate_app = typer.Typer(
+    add_completion=False,
+    pretty_exceptions_enable=False,
+    rich_markup_mode=None,
+    help=(
+        "Restricted SSH forced-command gate for autonomous MC campaigns"
+        " without shell or real-data access."
+    ),
+)
+app.add_typer(gate_app, name="gate")
+
+
+@gate_app.command("init")
+def gate_init_cmd(
+    gate_dir: Path = gate.DEFAULT_GATE_DIR,
+    work_dir: Path = gate.DEFAULT_WORK_DIR,
+    setup_script: Path | None = None,
+    max_jobs_per_split: Annotated[int, typer.Option(min=1)] = 500,
+    max_events_per_split: Annotated[int, typer.Option(min=1)] = 3_000_000,
+    max_disk_pct: Annotated[float, typer.Option(min=1.0, max=99.0)] = 80.0,
+    max_retries: Annotated[int, typer.Option(min=0)] = 2,
+    queue: Annotated[list[str] | None, typer.Option("--queue")] = None,
+    overwrite: bool = False,
+) -> None:
+    """Initialize a restricted AI gate directory and dispatch.sh wrapper."""
+    _run(
+        gate.gate_init,
+        gate_dir=gate_dir,
+        work_dir=work_dir,
+        setup_script=setup_script,
+        max_jobs_per_split=max_jobs_per_split,
+        max_events_per_split=max_events_per_split,
+        max_disk_pct=max_disk_pct,
+        max_retries=max_retries,
+        allowed_queues=queue if queue else ["s", "l"],
+        overwrite=overwrite,
+    )
+
+
+@gate_app.command("add-profile")
+def gate_add_profile_cmd(
+    name: str,
+    sim: Annotated[Path, typer.Option("--sim", exists=True, dir_okay=False)],
+    recon: Annotated[
+        Path, typer.Option("--recon", exists=True, dir_okay=False)
+    ],
+    gate_dir: Path = gate.DEFAULT_GATE_DIR,
+    description: str = "",
+    overwrite: bool = False,
+) -> None:
+    """Register a human-reviewed steering pair with pinned SHA-256 hashes."""
+    _run(
+        gate.gate_add_profile,
+        gate_dir,
+        name,
+        sim,
+        recon,
+        description=description,
+        overwrite=overwrite,
+    )
+
+
+@gate_app.command("dispatch")
+def gate_dispatch_cmd(
+    gate_dir: Path = gate.DEFAULT_GATE_DIR,
+    command: str | None = None,
+) -> None:
+    """Execute SSH_ORIGINAL_COMMAND under strict gate guardrails."""
+    code, payload = gate.gate_dispatch(gate_dir, raw_command=command)
+    if payload is not None:
+        _emit(payload, code=code)
+    raise typer.Exit(code=code)
 
 
 main = app

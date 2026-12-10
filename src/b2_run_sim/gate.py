@@ -1,0 +1,532 @@
+"""Simple, auditable SSH forced-command gate for autonomous MC campaigns.
+
+Read top-to-bottom to verify all four security guarantees:
+1. No shell: SSH_ORIGINAL_COMMAND is split with shlex and matched against an
+   explicit verb allowlist.
+2. Confinement: every AI read/write is confined to ``work_dir`` via ``_safe``
+   (strict identifier regex, ``is_relative_to``, and symlink rejection).
+3. No AI-supplied code: steering files live read-only under
+   ``gate_dir/profiles/<name>/`` (never writable through the gate).
+4. Guardrails & audit: caps jobs, events, retries, queues, and disk usage;
+   ``cancel`` kills only job IDs recorded in that split; every call is logged.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from subprocess import run
+from typing import Any, BinaryIO, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
+
+from . import api
+from .model import (
+    Campaign,
+    RunPaths,
+    Trial,
+    atomic_write,
+    file_sha256,
+    format_error,
+)
+from .runner import query_lsf, refresh_run
+
+DEFAULT_GATE_DIR = Path("~/b2_ai_gate")
+DEFAULT_WORK_DIR = Path("~/ai_work")
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+FETCH_EXTS = frozenset({".parquet", ".json"})
+ALLOWED_VERBS = frozenset(
+    {
+        "info",
+        "put-dec",
+        "put-campaign",
+        "setup",
+        "submit",
+        "status",
+        "cancel",
+        "export",
+        "fetch",
+        "clean",
+    }
+)
+ALLOWED_YAML_KEYS = frozenset(
+    {
+        "total_num_events",
+        "num_trials",
+        "num_subtrials_per_trial",
+        "sampling_type",
+        "seed",
+        "parameter_bounds",
+        "parameter_grid_counts",
+        "ccd",
+        "queue",
+        "max_jobs",
+        "max_retries",
+    }
+)
+FORBIDDEN_DEC_RE = re.compile(
+    r"(^|[\s/\\])\.\.([\s/\\]|$)|(^|[\s\"'])/[A-Za-z0-9_.-]+/|\.ssh",
+    re.IGNORECASE,
+)
+
+
+class GateConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    gate_dir: str
+    work_dir: str
+    setup_script: str | None = None
+    max_jobs_per_split: PositiveInt = 500
+    max_events_per_split: PositiveInt = 3_000_000
+    max_disk_pct: float = Field(default=80.0, gt=0.0, le=99.0)
+    max_retries: int = Field(default=2, ge=0)
+    allowed_queues: list[str] = Field(default_factory=lambda: ["s", "l"])
+
+    @model_validator(mode="after")
+    def _check_separate_dirs(self) -> GateConfig:
+        gd = Path(self.gate_dir).expanduser().resolve()
+        wd = Path(self.work_dir).expanduser().resolve()
+        for protected in (gd, (Path.home() / ".ssh").resolve()):
+            if (
+                wd == protected
+                or wd.is_relative_to(protected)
+                or protected.is_relative_to(wd)
+            ):
+                raise ValueError(f"work_dir ({wd}) must not overlap {protected}")
+        return self
+
+    @classmethod
+    def load(cls, gate_dir: Path | str) -> GateConfig:
+        path = Path(gate_dir).expanduser().resolve() / "gate.yaml"
+        return cls.model_validate(yaml.safe_load(path.read_text("utf-8")))
+
+
+# --- Core security checks ---------------------------------------------------
+
+def _name(val: str, label: str = "name") -> str:
+    if not NAME_RE.match(val):
+        raise ValueError(f"Invalid {label}: {val!r}")
+    return val
+
+
+def _safe(root: Path, *parts: str) -> Path:
+    base = root.resolve()
+    target = base.joinpath(*parts).resolve()
+    if not target.is_relative_to(base):
+        raise ValueError(f"Path escapes root: {target}")
+    cur = base
+    for part in target.relative_to(base).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Symlink forbidden: {cur}")
+    return target
+
+
+def _profile_files(gate_dir: Path, name: str) -> tuple[Path, Path]:
+    pdir = _safe(gate_dir / "profiles", _name(name, "profile"))
+    sim, rec = pdir / "steer_sim.py", pdir / "steer_recon.py"
+    if not (sim.is_file() and rec.is_file()):
+        raise FileNotFoundError(f"Profile {name!r} missing steer_sim/recon.py")
+    return sim, rec
+
+
+def _verify_campaign(
+    cfg: GateConfig, yaml_path: Path, camp_name: str, split: str
+) -> Campaign:
+    gd = Path(cfg.gate_dir).expanduser().resolve()
+    wd = Path(cfg.work_dir).expanduser().resolve()
+    camp = Campaign.load(yaml_path)
+    root = _safe(wd, camp_name)
+    if camp.split != split or camp.run_dir != (root / "data" / split):
+        raise ValueError("Campaign split or run_dir mismatch")
+    if camp.template_dec_path != (root / "dec.dec") or camp.keep_sim:
+        raise ValueError("Invalid template_dec or keep_sim=True")
+    if camp.queue not in cfg.allowed_queues:
+        raise ValueError(f"Queue {camp.queue!r} not in {cfg.allowed_queues}")
+    if camp.total_num_events > cfg.max_events_per_split:
+        raise ValueError(f"Events exceed limit ({cfg.max_events_per_split})")
+    if camp.jobs_total > cfg.max_jobs_per_split:
+        raise ValueError(f"Jobs exceed limit ({cfg.max_jobs_per_split})")
+    if camp.max_retries is None or camp.max_retries > cfg.max_retries:
+        raise ValueError(f"max_retries exceeds limit ({cfg.max_retries})")
+    prof_root = (gd / "profiles").resolve()
+    for p in (camp.sim_steer_path, camp.recon_steer_path):
+        if not p.is_relative_to(prof_root) or not p.is_file():
+            raise RuntimeError(f"Steering file outside approved profiles: {p}")
+    return camp
+
+
+def _disk_pct(path: Path) -> float:
+    du = shutil.disk_usage(path)
+    return round(100.0 * du.used / max(du.total, 1), 2)
+
+
+def _active_jids(run_dir: Path) -> list[str]:
+    if not run_dir.is_dir():
+        return []
+    jids: set[str] = set()
+    for tdir in RunPaths(run_dir).trial_dirs():
+        if (tdir / "metadata.json").is_file():
+            for job in Trial.load(tdir).jobs:
+                jid = job.job_id or ""
+                if job.state in ("submitted", "running") and jid.isdigit():
+                    jids.add(jid)
+    return sorted(jids)
+
+
+# --- Human setup (never reachable over the restricted SSH key) --------------
+
+def gate_init(
+    *,
+    gate_dir: Path | str = DEFAULT_GATE_DIR,
+    work_dir: Path | str = DEFAULT_WORK_DIR,
+    setup_script: Path | str | None = None,
+    max_jobs_per_split: int = 500,
+    max_events_per_split: int = 3_000_000,
+    max_disk_pct: float = 80.0,
+    max_retries: int = 2,
+    allowed_queues: list[str] | None = None,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Create ``gate.yaml``, ``work_dir``, and SSH forced-command wrapper."""
+    gd = Path(gate_dir).expanduser().resolve()
+    wd = Path(work_dir).expanduser().resolve()
+    if (gd / "gate.yaml").exists() and not overwrite:
+        raise FileExistsError(f"Gate already exists: {gd / 'gate.yaml'}")
+    setup_s = str(Path(setup_script).expanduser().resolve()) if setup_script else None
+    if setup_s and not Path(setup_s).is_file():
+        raise FileNotFoundError(f"setup_script not found: {setup_s}")
+    cfg = GateConfig(
+        gate_dir=str(gd),
+        work_dir=str(wd),
+        setup_script=setup_s,
+        max_jobs_per_split=max_jobs_per_split,
+        max_events_per_split=max_events_per_split,
+        max_disk_pct=max_disk_pct,
+        max_retries=max_retries,
+        allowed_queues=allowed_queues or ["s", "l"],
+    )
+    (gd / "profiles").mkdir(parents=True, exist_ok=True)
+    wd.mkdir(parents=True, exist_ok=True)
+    atomic_write(gd / "gate.yaml", yaml.safe_dump(cfg.model_dump(), sort_keys=False))
+
+    q, py = shlex.quote, str(Path(sys.executable).resolve())
+    dispatch = gd / "dispatch.sh"
+    atomic_write(
+        dispatch,
+        "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                f"B2_SETUP={q(setup_s) if setup_s else ''}",
+                'case "${SSH_ORIGINAL_COMMAND:-}" in',
+                '  info|fetch\\ *) ;;',
+                '  *) [ -n "$B2_SETUP" ] && [ -f "$B2_SETUP" ] &&'
+                ' source "$B2_SETUP" >/dev/null 2>&1 ;;',
+                "esac",
+                f"exec {q(py)} -m b2_run_sim.cli gate dispatch --gate-dir {q(str(gd))}",
+                "",
+            ]
+        ),
+    )
+    for p, mode in ((gd, 0o700), (gd / "gate.yaml", 0o600), (dispatch, 0o700)):
+        try:
+            os.chmod(p, mode)
+        except OSError:
+            pass
+    return {
+        "ok": True,
+        "gate_dir": str(gd),
+        "work_dir": str(wd),
+        "dispatch_script": str(dispatch),
+        "authorized_keys_prefix": (
+            f'command="{dispatch}",no-port-forwarding,'
+            "no-X11-forwarding,no-agent-forwarding,no-pty"
+        ),
+    }
+
+
+def gate_add_profile(
+    gate_dir: Path | str,
+    name: str,
+    sim_steer: Path | str,
+    recon_steer: Path | str,
+    *,
+    description: str = "",
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Install a human-reviewed steering pair read-only under ``profiles/``."""
+    gd = Path(GateConfig.load(gate_dir).gate_dir).expanduser().resolve()
+    pdir = _safe(gd / "profiles", _name(name, "profile"))
+    if pdir.exists() and not overwrite:
+        raise FileExistsError(f"Profile {name!r} already exists")
+    pdir.mkdir(parents=True, exist_ok=True)
+    sim_dst, rec_dst = pdir / "steer_sim.py", pdir / "steer_recon.py"
+    for src, dst in ((sim_steer, sim_dst), (recon_steer, rec_dst)):
+        sp = Path(src).expanduser().resolve()
+        if not sp.is_file():
+            raise FileNotFoundError(f"Steering file not found: {sp}")
+        try:
+            if dst.exists():
+                os.chmod(dst, 0o600)
+            shutil.copy2(sp, dst)
+            os.chmod(dst, 0o444)
+        except OSError:
+            shutil.copy2(sp, dst)
+    if description:
+        atomic_write(pdir / "description.txt", description.strip() + "\n")
+    return {
+        "ok": True,
+        "profile": name,
+        "sim_sha256": file_sha256(sim_dst),
+        "recon_sha256": file_sha256(rec_dst),
+    }
+
+
+# --- Restricted SSH command dispatcher --------------------------------------
+
+def _run_verb(
+    cfg: GateConfig,
+    verb: str,
+    args: list[str],
+    in_s: BinaryIO,
+    out_s: BinaryIO,
+    backend: Literal["lsf", "local"],
+) -> dict[str, Any] | None:
+    gd = Path(cfg.gate_dir).expanduser().resolve()
+    wd = Path(cfg.work_dir).expanduser().resolve()
+
+    if verb == "info":
+        profs = sorted(
+            p.name
+            for p in (gd / "profiles").iterdir()
+            if p.is_dir() and (p / "steer_sim.py").is_file()
+        )
+        camps: dict[str, Any] = {}
+        for cdir in sorted(wd.iterdir()) if wd.is_dir() else []:
+            if not cdir.is_dir() or cdir.is_symlink() or not NAME_RE.match(cdir.name):
+                continue
+            ddir, edir = cdir / "data", cdir / "exports"
+            camps[cdir.name] = {
+                "splits": sorted(p.name for p in ddir.iterdir() if p.is_dir())
+                if ddir.is_dir()
+                else [],
+                "exports": [
+                    {
+                        "path": p.relative_to(edir).as_posix(),
+                        "bytes": p.stat().st_size,
+                    }
+                    for p in sorted(edir.rglob("*"))
+                    if p.is_file()
+                    and not p.is_symlink()
+                    and p.suffix.lower() in FETCH_EXTS
+                ]
+                if edir.is_dir()
+                else [],
+            }
+        return {
+            "ok": True,
+            "profiles": profs,
+            "disk_used_pct": _disk_pct(wd),
+            "campaigns": camps,
+        }
+
+    if verb == "put-dec" and len(args) == 1:
+        camp = _name(args[0], "campaign")
+        raw = in_s.read(16_385)
+        if not raw or len(raw) > 16_384 or b"\x00" in raw:
+            raise ValueError("dec.dec must be 1..16384 bytes without NULs")
+        text = raw.decode("utf-8")
+        if FORBIDDEN_DEC_RE.search(text):
+            raise ValueError("Forbidden path pattern in dec.dec")
+        cdir = _safe(wd, camp)
+        cdir.mkdir(parents=True, exist_ok=True)
+        dec = _safe(cdir, "dec.dec")
+        atomic_write(dec, text)
+        return {"ok": True, "campaign": camp, "sha256": file_sha256(dec)}
+
+    if verb == "put-campaign" and len(args) == 3:
+        camp, split, pname = _name(args[0]), _name(args[1]), _name(args[2])
+        sim_p, rec_p = _profile_files(gd, pname)
+        raw = in_s.read(16_385)
+        if not raw or len(raw) > 16_384:
+            raise ValueError("campaign YAML must be 1..16384 bytes")
+        parsed = yaml.safe_load(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("campaign YAML must be a mapping")
+        extra = sorted(set(parsed) - ALLOWED_YAML_KEYS)
+        if extra:
+            raise ValueError(f"Disallowed YAML keys: {extra}")
+        cdir = _safe(wd, camp)
+        if not _safe(cdir, "dec.dec").is_file():
+            raise FileNotFoundError(f"Upload dec.dec first: put-dec {camp}")
+        pinned = {
+            **parsed,
+            "split": split,
+            "parent_dir": "data",
+            "sim_steer": str(sim_p),
+            "recon_steer": str(rec_p),
+            "template_dec": "dec.dec",
+            "keep_sim": False,
+            "queue": str(parsed.get("queue", cfg.allowed_queues[0])),
+            "max_jobs": min(
+                int(parsed.get("max_jobs") or cfg.max_jobs_per_split),
+                cfg.max_jobs_per_split,
+            ),
+            "max_retries": min(
+                int(parsed.get("max_retries") or cfg.max_retries),
+                cfg.max_retries,
+            ),
+        }
+        cyaml = _safe(cdir, f"campaign_{split}.yaml")
+        tmp = _safe(cdir, f".campaign_{split}.tmp.yaml")
+        try:
+            atomic_write(tmp, yaml.safe_dump(pinned, sort_keys=False))
+            _verify_campaign(cfg, tmp, camp, split)
+            plan_res = api.plan(tmp)
+            if not plan_res.get("ok"):
+                raise ValueError("; ".join(plan_res.get("issues", ["invalid"])))
+            os.replace(tmp, cyaml)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return {"ok": True, "campaign": camp, "split": split, "plan": plan_res}
+
+    if verb == "setup" and len(args) in (2, 3):
+        if len(args) == 3 and args[2] != "--exist-ok":
+            raise ValueError(f"Unknown flag: {args[2]!r}")
+        camp, split = _name(args[0]), _name(args[1])
+        cyaml = _safe(wd, camp, f"campaign_{split}.yaml")
+        _verify_campaign(cfg, cyaml, camp, split)
+        return api.setup(cyaml, exist_ok=(len(args) == 3))
+
+    if verb == "submit" and len(args) >= 2:
+        camp, split, flags = _name(args[0]), _name(args[1]), set(args[2:])
+        if not flags <= {"--dry-run", "--failed"}:
+            raise ValueError(f"Unknown flags: {sorted(flags)}")
+        dry_run = "--dry-run" in flags
+        cyaml = _safe(wd, camp, f"campaign_{split}.yaml")
+        _verify_campaign(cfg, cyaml, camp, split)
+        if not dry_run and _disk_pct(wd) > cfg.max_disk_pct:
+            raise RuntimeError(f"Disk exceeds limit ({cfg.max_disk_pct}%)")
+        return api.submit(
+            cyaml,
+            dry_run=dry_run,
+            yes=not dry_run,
+            only_failed="--failed" in flags,
+            backend=backend,
+            verbose=False,
+        )
+
+    if verb == "status" and len(args) in (2, 3):
+        if len(args) == 3 and args[2] != "--no-bjobs":
+            raise ValueError(f"Unknown flag: {args[2]!r}")
+        rdir = _safe(wd, _name(args[0]), "data", _name(args[1]))
+        res = api.report(rdir, log_tail_lines=20, query_lsf=(len(args) == 2))
+        res["disk_used_pct"] = _disk_pct(wd)
+        return res
+
+    if verb == "cancel" and len(args) == 2:
+        rdir = _safe(wd, _name(args[0]), "data", _name(args[1]))
+        refresh_run(rdir, query_lsf_queue=True)
+        jids = _active_jids(rdir)
+        if not jids:
+            return {"ok": True, "killed_job_ids": []}
+        proc = run(["bkill", *jids], capture_output=True, text=True, check=False)
+        return {"ok": proc.returncode == 0, "killed_job_ids": jids}
+
+    if verb == "export" and len(args) >= 2:
+        camp, split, flags = _name(args[0]), _name(args[1]), set(args[2:])
+        if not flags <= {"--float32", "--merge", "--allow-incomplete", "--no-bjobs"}:
+            raise ValueError(f"Unknown flags: {sorted(flags)}")
+        return api.export(
+            _safe(wd, camp, "data", split),
+            out_dir=_safe(wd, camp, "exports", split),
+            float32=("--float32" in flags),
+            compression="zstd",
+            merge=("--merge" in flags),
+            allow_incomplete=("--allow-incomplete" in flags),
+            overwrite=True,
+            query_lsf=("--no-bjobs" not in flags),
+        )
+
+    if verb == "fetch" and len(args) == 2:
+        camp, rel = _name(args[0]), args[1]
+        if rel.startswith(("/", "\\")) or ".." in Path(rel).parts:
+            raise ValueError(f"Invalid path: {rel!r}")
+        target = _safe(wd, camp, "exports", rel)
+        if not target.is_file() or target.suffix.lower() not in FETCH_EXTS:
+            raise ValueError(f"Fetch allowed only for {sorted(FETCH_EXTS)}")
+        with open(target, "rb") as f:
+            shutil.copyfileobj(f, out_s, length=1024 * 1024)
+        out_s.flush()
+        return None
+
+    if verb == "clean" and len(args) in (2, 3):
+        if len(args) == 3 and args[2] != "--exports":
+            raise ValueError(f"Unknown flag: {args[2]!r}")
+        camp, split = _name(args[0]), _name(args[1])
+        kind = "exports" if len(args) == 3 else "data"
+        target = _safe(wd, camp, kind, split)
+        if kind == "data":
+            jids = _active_jids(target)
+            if jids and query_lsf(jids) != {}:
+                raise RuntimeError("Active jobs remain; cancel before clean")
+        if target.exists():
+            shutil.rmtree(target)
+        return {"ok": True, "removed": f"{camp}/{kind}/{split}"}
+
+    raise ValueError(f"Unknown verb or arguments: {verb!r}")
+
+
+def gate_dispatch(
+    gate_dir: Path | str,
+    raw_command: str | None = None,
+    *,
+    stdin_stream: BinaryIO | None = None,
+    stdout_stream: BinaryIO | None = None,
+    backend: Literal["lsf", "local"] = "lsf",
+) -> tuple[int, dict[str, Any] | None]:
+    """Execute one forced SSH command and append an audit log line."""
+    cfg = GateConfig.load(gate_dir)
+    raw = (
+        os.environ.get("SSH_ORIGINAL_COMMAND", "")
+        if raw_command is None
+        else raw_command
+    ).strip()
+    in_s = stdin_stream if stdin_stream is not None else sys.stdin.buffer
+    out_s = stdout_stream if stdout_stream is not None else sys.stdout.buffer
+    verb = ""
+    try:
+        tokens = shlex.split(raw) if raw else ["info"]
+        verb = tokens[0]
+        if verb not in ALLOWED_VERBS:
+            raise ValueError(
+                f"Disallowed verb {verb!r}; allowed: {sorted(ALLOWED_VERBS)}"
+            )
+        res = _run_verb(cfg, verb, tokens[1:], in_s, out_s, backend)
+        ok = True if res is None else bool(res.get("ok", True))
+        err = ""
+    except Exception as exc:
+        issues = format_error(exc)
+        res, ok, err = {"ok": False, "issues": issues}, False, "; ".join(issues)
+
+    entry = {
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "verb": verb or "<invalid>",
+        "raw": raw[:300],
+        "ok": ok,
+        "error": err or None,
+    }
+    try:
+        log = Path(cfg.gate_dir).expanduser().resolve() / "audit.log"
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass
+    return (0 if ok else 1), res
