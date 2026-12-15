@@ -51,6 +51,7 @@ FETCH_EXTS = frozenset({".parquet", ".json"})
 ALLOWED_VERBS = frozenset(
     {
         "info",
+        "show-profile",
         "put-dec",
         "put-campaign",
         "setup",
@@ -146,10 +147,27 @@ def _safe(root: Path, *parts: str) -> Path:
 
 def _profile_files(gate_dir: Path, name: str) -> tuple[Path, Path]:
     pdir = _safe(gate_dir / "profiles", _name(name, "profile"))
-    sim, rec = pdir / "steer_sim.py", pdir / "steer_recon.py"
+    sim = _safe(pdir, "steer_sim.py")
+    rec = _safe(pdir, "steer_recon.py")
     if not (sim.is_file() and rec.is_file()):
         raise FileNotFoundError(f"Profile {name!r} missing steer_sim/recon.py")
     return sim, rec
+
+
+def _profile_description(pdir: Path) -> str:
+    desc_p = pdir / "description.txt"
+    if not desc_p.is_file() or desc_p.is_symlink():
+        return ""
+    return desc_p.read_text("utf-8").strip()
+
+
+def _profile_summary(gate_dir: Path, name: str) -> dict[str, str]:
+    sim, rec = _profile_files(gate_dir, name)
+    return {
+        "description": _profile_description(sim.parent),
+        "sim_sha256": file_sha256(sim),
+        "recon_sha256": file_sha256(rec),
+    }
 
 
 def _verify_campaign(
@@ -239,8 +257,8 @@ def _render_dispatch(
             "}",
             "",
             'case "$CMD" in',
-            '  ""|info|put-dec[[:space:]]*|put-campaign[[:space:]]*'
-            "|setup[[:space:]]*|fetch[[:space:]]*)",
+            '  ""|info|show-profile[[:space:]]*|put-dec[[:space:]]*'
+            "|put-campaign[[:space:]]*|setup[[:space:]]*|fetch[[:space:]]*)",
             "    ;;",
             "  status[[:space:]]*|cancel[[:space:]]*"
             "|export[[:space:]]*|clean[[:space:]]*)",
@@ -418,12 +436,18 @@ def _run_verb(
     gd = Path(cfg.gate_dir).expanduser().resolve()
     wd = Path(cfg.work_dir).expanduser().resolve()
 
-    if verb == "info":
+    if verb == "info" and not args:
+        prof_root = gd / "profiles"
         profs = sorted(
             p.name
-            for p in (gd / "profiles").iterdir()
-            if p.is_dir() and (p / "steer_sim.py").is_file()
+            for p in (prof_root.iterdir() if prof_root.is_dir() else [])
+            if p.is_dir()
+            and not p.is_symlink()
+            and NAME_RE.match(p.name)
+            and (p / "steer_sim.py").is_file()
+            and (p / "steer_recon.py").is_file()
         )
+        prof_details = {name: _profile_summary(gd, name) for name in profs}
         camps: dict[str, Any] = {}
         for cdir in sorted(wd.iterdir()) if wd.is_dir() else []:
             if not cdir.is_dir() or cdir.is_symlink() or not NAME_RE.match(cdir.name):
@@ -448,9 +472,31 @@ def _run_verb(
             }
         return {
             "ok": True,
+            "b2_release": cfg.b2_release,
             "profiles": profs,
+            "profile_details": prof_details,
+            "limits": {
+                "allowed_queues": cfg.allowed_queues,
+                "max_jobs_per_split": cfg.max_jobs_per_split,
+                "max_events_per_split": cfg.max_events_per_split,
+                "max_disk_pct": cfg.max_disk_pct,
+                "max_retries": cfg.max_retries,
+            },
             "disk_used_pct": _disk_pct(wd),
             "campaigns": camps,
+        }
+
+    if verb == "show-profile" and len(args) == 1:
+        pname = _name(args[0], "profile")
+        sim_p, rec_p = _profile_files(gd, pname)
+        return {
+            "ok": True,
+            "profile": pname,
+            "description": _profile_description(sim_p.parent),
+            "sim_sha256": file_sha256(sim_p),
+            "recon_sha256": file_sha256(rec_p),
+            "steer_sim": sim_p.read_text("utf-8"),
+            "steer_recon": rec_p.read_text("utf-8"),
         }
 
     if verb == "put-dec" and len(args) == 1:

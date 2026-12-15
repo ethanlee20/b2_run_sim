@@ -387,6 +387,7 @@ def test_dispatch_sh_three_tier_env_loading(
     for cmd in (
         "",
         "info",
+        "show-profile det_mu",
         "put-dec c1",
         "put-campaign c1 s p",
         "setup c1 s",
@@ -427,3 +428,63 @@ def test_dispatch_sh_three_tier_env_loading(
     )
     assert run_cmd("status c1 s") == ["lsf"]
     assert run_cmd("submit c1 s") == ["lsf", "custom"]
+
+
+def test_enriched_info_and_show_profile(tmp_path: Path):
+    b2_tools = tmp_path / "b2setup"
+    b2_tools.write_text("# stub\n", encoding="utf-8")
+    gd, _ = _make_gate(
+        tmp_path,
+        b2_release="release-11-00-01",
+        b2_tools=b2_tools,
+        auto_lsf_profile=False,
+        max_jobs_per_split=42,
+        max_events_per_split=10_000,
+        max_disk_pct=75.0,
+        max_retries=1,
+        allowed_queues=["s"],
+    )
+
+    code, info = _disp(gd, "info")
+    assert code == 0 and info is not None
+    assert info["b2_release"] == "release-11-00-01"
+    assert info["profiles"] == ["det_mu"]
+    assert info["profile_details"]["det_mu"]["description"] == "mu"
+    assert len(info["profile_details"]["det_mu"]["sim_sha256"]) == 64
+    assert len(info["profile_details"]["det_mu"]["recon_sha256"]) == 64
+    assert info["limits"] == {
+        "allowed_queues": ["s"],
+        "max_jobs_per_split": 42,
+        "max_events_per_split": 10_000,
+        "max_disk_pct": 75.0,
+        "max_retries": 1,
+    }
+    # Raw server paths stay hidden from AI info output
+    for hidden in ("gate_dir", "work_dir", "setup_script", "lsf_profile"):
+        assert hidden not in info
+
+    # Extra args on info are rejected
+    assert _disp(gd, "info extra")[0] == 1
+
+    # show-profile returns exact steering scripts and hashes
+    code, prof = _disp(gd, "show-profile det_mu")
+    assert code == 0 and prof is not None
+    assert prof["profile"] == "det_mu"
+    assert prof["description"] == "mu"
+    assert prof["steer_sim"] == "# sim\n"
+    assert prof["steer_recon"] == "# recon\n"
+    assert prof["sim_sha256"] == info["profile_details"]["det_mu"]["sim_sha256"]
+    assert (
+        prof["recon_sha256"]
+        == info["profile_details"]["det_mu"]["recon_sha256"]
+    )
+
+    # Reject missing, traversal, or extra args on show-profile
+    for bad in (
+        "show-profile",
+        "show-profile det_mu extra",
+        "show-profile missing",
+        "show-profile ../gate.yaml",
+        "show-profile ../audit.log",
+    ):
+        assert _disp(gd, bad)[0] == 1

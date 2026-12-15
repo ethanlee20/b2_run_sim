@@ -42,7 +42,8 @@ Run autonomous `b2_run_sim` Monte Carlo campaigns over a dedicated SSH key with 
 
 | Command | Action |
 |---|---|
-| `info` | Show approved profiles, limits, disk usage, campaigns, and exports |
+| `info` | Show approved profiles (descriptions + SHA-256), limits, disk usage, campaigns, and exports |
+| `show-profile <profile>` | Read-only view of an approved profile's `steer_sim.py` and `steer_recon.py` |
 | `put-dec <camp>` | Upload `dec.dec` via `stdin` |
 | `put-campaign <camp> <split> <profile>` | Upload physics-only YAML via `stdin` (server pins steer/paths) |
 | `setup <camp> <split> [--exist-ok]` | Run `b2-run-sim setup` |
