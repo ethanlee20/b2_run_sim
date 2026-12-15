@@ -217,7 +217,10 @@ def gate_init(
     wd.mkdir(parents=True, exist_ok=True)
     atomic_write(gd / "gate.yaml", yaml.safe_dump(cfg.model_dump(), sort_keys=False))
 
-    q, py = shlex.quote, str(Path(sys.executable).resolve())
+    q = shlex.quote
+    # Preserve the venv symlink basename so Python still discovers pyvenv.cfg!
+    py_path = Path(sys.executable)
+    py = str(py_path.parent.resolve() / py_path.name)
     dispatch = gd / "dispatch.sh"
     atomic_write(
         dispatch,
@@ -226,7 +229,7 @@ def gate_init(
                 "#!/usr/bin/env bash",
                 f"B2_SETUP={q(setup_s) if setup_s else ''}",
                 'case "${SSH_ORIGINAL_COMMAND:-}" in',
-                '  info|fetch\\ *) ;;',
+                '  ""|info|fetch\\ *) ;;',
                 '  *) [ -n "$B2_SETUP" ] && [ -f "$B2_SETUP" ] &&'
                 ' source "$B2_SETUP" >/dev/null 2>&1 ;;',
                 "esac",
