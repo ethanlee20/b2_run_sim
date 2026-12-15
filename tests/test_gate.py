@@ -17,6 +17,7 @@ from b2_run_sim import (
     gate_dispatch,
     gate_doctor,
     gate_init,
+    gate_ssh_config,
 )
 from b2_run_sim.cli import app
 from b2_run_sim.model import Trial
@@ -689,3 +690,92 @@ def test_gate_doctor_posix_end_to_end(tmp_path: Path):
             overwrite=True,
             verify=True,
         )
+
+
+def test_gate_ssh_config_json_raw_and_validation(tmp_path: Path):
+    gd, wd = tmp_path / "gate", tmp_path / "work"
+    gate_init(gate_dir=gd, work_dir=wd, auto_lsf_profile=False, verify=False)
+
+    # With jump host + auto-detected dispatch.sh from gate_dir
+    out = gate_ssh_config(
+        user="elee20",
+        host="login.cc.kek.jp",
+        jump_host="sshcc1.kek.jp",
+        alias="kekcc-ai",
+        key_path="~/.ssh/id_kekcc_ai",
+        gate_dir=gd,
+    )
+    assert out["ok"] and out["jump_alias"] == "kekcc-ai-jump"
+    assert "ProxyJump kekcc-ai-jump" in out["ssh_config"]
+    assert "IdentityAgent ~/.ssh/b2_ai_agent.sock" in out["ssh_config"]
+    assert "ConnectTimeout 10" in out["ssh_config"]
+    assert "GSSAPIAuthentication no" in out["ssh_config"]
+    assert (
+        out["jump_authorized_keys_prefix"]
+        == 'restrict,port-forwarding,permitopen="login.cc.kek.jp:22",'
+        'command="/bin/false"'
+    )
+    assert str((gd / "dispatch.sh").resolve()) in out[
+        "target_authorized_keys_prefix"
+    ]
+    assert "no-user-rc" in out["target_authorized_keys_prefix"]
+    assert "ssh-keygen -t ed25519" in out["commands"]["keygen"]
+    assert "ssh-add -t 8h" in out["commands"]["unlock"]
+    assert "ssh-add -D" in out["commands"]["revoke"]
+
+    # Single-hop (no jump host) omits ProxyJump and jump prefix
+    single = gate_ssh_config(
+        user="alice", host="compute.example.org", gate_dir=tmp_path / "none"
+    )
+    assert single["jump_alias"] is None
+    assert single["jump_authorized_keys_prefix"] is None
+    assert "ProxyJump" not in single["ssh_config"]
+
+    # Rejects newlines / whitespace / quotes
+    for bad_kwargs in (
+        {"user": "a b", "host": "h"},
+        {"user": "u", "host": "h\nEvil yes"},
+        {"user": "u", "host": "h", "dispatch_path": '/a/"b'},
+    ):
+        with pytest.raises(ValueError):
+            gate_ssh_config(**bad_kwargs)
+
+    # CLI returns JSON by default and copy-pasteable text with --raw
+    runner = CliRunner()
+    r_json = runner.invoke(
+        app,
+        [
+            "gate",
+            "ssh-config",
+            "--user",
+            "elee20",
+            "--host",
+            "login.cc.kek.jp",
+            "--jump-host",
+            "sshcc1.kek.jp",
+            "--gate-dir",
+            str(gd),
+        ],
+    )
+    assert r_json.exit_code == 0 and json.loads(r_json.output)["ok"]
+
+    r_raw = runner.invoke(
+        app,
+        [
+            "gate",
+            "ssh-config",
+            "--user",
+            "elee20",
+            "--host",
+            "login.cc.kek.jp",
+            "--jump-host",
+            "sshcc1.kek.jp",
+            "--gate-dir",
+            str(gd),
+            "--raw",
+        ],
+    )
+    assert r_raw.exit_code == 0
+    assert "# 1. Create dedicated SSH key" in r_raw.output
+    assert "Host b2-ai-jump" in r_raw.output
+    assert "permitopen=\"login.cc.kek.jp:22\"" in r_raw.output

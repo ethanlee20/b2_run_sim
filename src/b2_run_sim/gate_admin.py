@@ -41,6 +41,7 @@ UNSAFE_RESTRICT_OVERRIDES = frozenset(
 KEY_TYPE_RE = re.compile(
     r"\s+(ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-\S+|sk-\S+)\s+"
 )
+SSH_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:@/-]+$")
 
 
 def _check(name: str, status: CheckStatus, detail: str) -> dict[str, str]:
@@ -516,3 +517,172 @@ def gate_doctor(
         "summary": summary,
         "checks": checks,
     }
+
+
+def _ssh_tok(val: str, label: str) -> str:
+    if not val or not SSH_TOKEN_RE.match(val):
+        raise ValueError(f"Invalid {label}: {val!r}")
+    return val
+
+
+def _ssh_path(val: str, label: str) -> str:
+    if not val or "\n" in val or "\r" in val or '"' in val:
+        raise ValueError(f"Invalid {label}: {val!r}")
+    return val
+
+
+def gate_ssh_config(
+    *,
+    user: str,
+    host: str,
+    alias: str = "b2-ai",
+    jump_host: str | None = None,
+    jump_user: str | None = None,
+    jump_alias: str | None = None,
+    key_path: str | None = None,
+    agent_sock: str = "~/.ssh/b2_ai_agent.sock",
+    dispatch_path: str | None = None,
+    gate_dir: Path | str = DEFAULT_GATE_DIR,
+    connect_timeout: int = 10,
+    agent_lifetime: str = "8h",
+) -> dict[str, Any]:
+    """Render ready-to-paste SSH config, authorized_keys, and agent snippets.
+
+    Strictly read-only: never writes to ``~/.ssh/``.
+    """
+    u = _ssh_tok(user, "user")
+    h = _ssh_tok(host, "host")
+    al = _ssh_tok(alias, "alias")
+    kp = _ssh_path(
+        key_path if key_path is not None else f"~/.ssh/id_{al.replace('-', '_')}",
+        "key_path",
+    )
+    sock = _ssh_path(agent_sock, "agent_sock")
+    life = _ssh_tok(agent_lifetime, "agent_lifetime")
+    if connect_timeout < 1:
+        raise ValueError("connect_timeout must be >= 1")
+
+    if dispatch_path is not None:
+        disp = _ssh_path(dispatch_path, "dispatch_path")
+    else:
+        gd = Path(gate_dir).expanduser().resolve()
+        if (gd / "gate.yaml").is_file():
+            cfg = GateConfig.load(gd)
+            disp = str(
+                Path(cfg.gate_dir).expanduser().resolve() / "dispatch.sh"
+            )
+        else:
+            disp = "/path/to/b2_ai_gate/dispatch.sh"
+
+    common = [
+        f"    IdentityFile {kp}",
+        "    IdentitiesOnly yes",
+        f"    IdentityAgent {sock}",
+        "    ControlMaster no",
+        "    ControlPath none",
+        f"    ConnectTimeout {connect_timeout}",
+        "    ServerAliveInterval 15",
+        "    ServerAliveCountMax 3",
+        "    GSSAPIAuthentication no",
+    ]
+    blocks: list[str] = []
+    j_prefix: str | None = None
+    j_alias_out: str | None = None
+    if jump_host:
+        jh = _ssh_tok(jump_host, "jump_host")
+        ju = _ssh_tok(jump_user or u, "jump_user")
+        ja = _ssh_tok(jump_alias or f"{al}-jump", "jump_alias")
+        j_alias_out = ja
+        blocks.append(
+            "\n".join([f"Host {ja}", f"    HostName {jh}", f"    User {ju}", *common])
+        )
+        blocks.append(
+            "\n".join(
+                [
+                    f"Host {al}",
+                    f"    HostName {h}",
+                    f"    User {u}",
+                    f"    ProxyJump {ja}",
+                    *common,
+                ]
+            )
+        )
+        j_prefix = (
+            f'restrict,port-forwarding,permitopen="{h}:22",command="/bin/false"'
+        )
+    else:
+        blocks.append(
+            "\n".join([f"Host {al}", f"    HostName {h}", f"    User {u}", *common])
+        )
+
+    t_prefix = (
+        f'command="{disp}",no-port-forwarding,'
+        "no-X11-forwarding,no-agent-forwarding,no-pty,no-user-rc"
+    )
+    return {
+        "ok": True,
+        "alias": al,
+        "jump_alias": j_alias_out,
+        "ssh_config": "\n\n".join(blocks) + "\n",
+        "jump_authorized_keys_prefix": j_prefix,
+        "target_authorized_keys_prefix": t_prefix,
+        "commands": {
+            "keygen": f'ssh-keygen -t ed25519 -f {kp} -C "{al}"',
+            "unlock": (
+                f"chmod 700 ~/.ssh && rm -f {sock} && "
+                f"ssh-agent -a {sock} >/dev/null && "
+                f"SSH_AUTH_SOCK={sock} ssh-add -t {life} {kp}"
+            ),
+            "revoke": f"SSH_AUTH_SOCK={sock} ssh-add -D",
+            "test": f"ssh -o BatchMode=yes {al} info",
+        },
+    }
+
+
+def format_ssh_config_raw(payload: dict[str, Any]) -> str:
+    """Format ``gate_ssh_config`` output as a copy-pasteable text guide."""
+    cmds = payload["commands"]
+    step = 1
+    lines = [
+        f"# {step}. Create dedicated SSH key locally (skip if it exists):",
+        cmds["keygen"],
+        "",
+    ]
+    step += 1
+    lines.extend(
+        [
+            f"# {step}. Append to local ~/.ssh/config (chmod 600 ~/.ssh/config):",
+            payload["ssh_config"].rstrip("\n"),
+            "",
+        ]
+    )
+    if payload.get("jump_authorized_keys_prefix"):
+        step += 1
+        lines.extend(
+            [
+                f"# {step}. Prepend to your .pub key on jump host "
+                "(~/.ssh/authorized_keys):",
+                payload["jump_authorized_keys_prefix"],
+                "",
+            ]
+        )
+    step += 1
+    lines.extend(
+        [
+            f"# {step}. Prepend to your .pub key on compute server "
+            "(~/.ssh/authorized_keys):",
+            payload["target_authorized_keys_prefix"],
+            "",
+        ]
+    )
+    step += 1
+    lines.extend(
+        [
+            f"# {step}. Unlock agent for bounded window / test / revoke anytime:",
+            cmds["unlock"],
+            cmds["test"],
+            f"# Revoke: {cmds['revoke']}",
+            "",
+        ]
+    )
+    return "\n".join(lines)

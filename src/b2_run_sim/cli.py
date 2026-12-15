@@ -259,6 +259,53 @@ def gate_doctor_cmd(
     )
 
 
+@gate_app.command("ssh-config")
+def gate_ssh_config_cmd(
+    user: Annotated[str, typer.Option("--user", help="Remote SSH username.")],
+    host: Annotated[
+        str, typer.Option("--host", help="Compute server hostname.")
+    ],
+    alias: str = "b2-ai",
+    jump_host: str | None = None,
+    jump_user: str | None = None,
+    jump_alias: str | None = None,
+    key: str | None = None,
+    agent_sock: str = "~/.ssh/b2_ai_agent.sock",
+    dispatch_path: str | None = None,
+    gate_dir: Path = gate.DEFAULT_GATE_DIR,
+    connect_timeout: Annotated[int, typer.Option(min=1)] = 10,
+    agent_lifetime: str = "8h",
+    raw: Annotated[
+        bool,
+        typer.Option(
+            "--raw", help="Print copy-pasteable text instead of JSON."
+        ),
+    ] = False,
+) -> None:
+    """Print ready-to-paste SSH config, authorized_keys, and agent snippets."""
+    try:
+        payload = gate_admin.gate_ssh_config(
+            user=user,
+            host=host,
+            alias=alias,
+            jump_host=jump_host,
+            jump_user=jump_user,
+            jump_alias=jump_alias,
+            key_path=key,
+            agent_sock=agent_sock,
+            dispatch_path=dispatch_path,
+            gate_dir=gate_dir,
+            connect_timeout=connect_timeout,
+            agent_lifetime=agent_lifetime,
+        )
+    except _CLI_ERRORS as exc:
+        _emit({"ok": False, "issues": format_error(exc)}, code=1)
+    if raw:
+        typer.echo(gate_admin.format_ssh_config_raw(payload), nl=False)
+        raise typer.Exit(code=0)
+    _emit(payload, code=0)
+
+
 @gate_app.command("add-profile")
 def gate_add_profile_cmd(
     name: str,

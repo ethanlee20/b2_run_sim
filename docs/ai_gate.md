@@ -2,56 +2,131 @@
 
 Run autonomous `b2_run_sim` Monte Carlo campaigns over a dedicated SSH key with **no shell**, **no AI-supplied code**, and **no filesystem access outside `work_dir`**.
 
-* Only declarative `dec.dec` files and physics-only campaign YAMLs can be uploaded.
-* Steering scripts (`steer_sim.py`, `steer_recon.py`) are human-registered and stored read-only under `gate_dir/profiles/` (never writable through the gate).
-* Caps jobs, events, queues, and disk usage; `cancel` kills only that split's job IDs; every call is logged to `audit.log`.
+## Security Model: Guardhouse vs. Sandbox
 
-## Setup
+```text
+~/b2_ai_gate/  (Guardhouse — human-only, chmod 700; AI can never write here)
+├── dispatch.sh       # SSH forced-command bouncer (3-tier env loading)
+├── gate.yaml         # Guardrails (work_dir, job/event/disk caps, queues, basf2/LSF)
+├── profiles/<name>/  # Human-reviewed steer_sim.py & steer_recon.py (read-only 0444)
+└── audit.log         # Append-only JSON log of every allowed & blocked AI command
 
-1. **Create a dedicated passphrase-protected SSH key locally** (keep your normal key separate):
-   ```bash
-   ssh-keygen -t ed25519 -f ~/.ssh/id_b2_ai -C "b2-ai"
-   ```
+~/ai_work/     (Sandbox — the ONLY directory the AI key may read/write)
+└── <campaign>/
+    ├── dec.dec
+    ├── campaign_<split>.yaml
+    ├── data/<split>/...
+    └── exports/<split>/*.parquet
+```
 
-2. **Initialize the gate and register reviewed steering scripts on the compute server:**
-   ```bash
-   # Official CVMFS basf2 release (auto-detects /opt/lsf/conf/profile.lsf):
-   b2-run-sim gate init --gate-dir ~/b2_ai_gate --work-dir ~/ai_work --b2-release release-11-00-01
-   # Or use --setup-script ~/setup.bash for a custom local basf2 build.
+* **No shell:** `SSH_ORIGINAL_COMMAND` is split with `shlex` and matched against a fixed `ALLOWED_VERBS` allowlist in `src/b2_run_sim/gate.py`.
+* **No AI-supplied code:** steering scripts are human-registered into `gate_dir/profiles/` (read-only `0444`, SHA-256 pinned). The AI can inspect approved scripts via `show-profile`, never edit them.
+* **Confinement:** every AI path is validated with a strict identifier regex, `is_relative_to`, and symlink rejection; `gate init` refuses overlapping `gate_dir` and `work_dir`.
+* **Guardrails & audit:** caps jobs, events, retries, queues, and disk usage; `cancel` kills only job IDs recorded in that split; every call is logged to `audit.log`.
 
-   b2-run-sim gate add-profile my_profile \
-     --sim ./steer_sim.py --recon ./steer_recon.py \
-     --description "Reviewed MC steering scripts"
+---
 
-   b2-run-sim gate doctor --gate-dir ~/b2_ai_gate
-   ```
-   `gate init` prints the `authorized_keys_prefix` to prepend to your `.pub` key in `~/.ssh/authorized_keys` on the compute server:
-   ```text
-   command="/path/to/b2_ai_gate/dispatch.sh",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,no-user-rc ssh-ed25519 AAAA...
-   ```
-   If using a jump host, restrict the key there too:
-   ```text
-   restrict,port-forwarding,permitopen="<work-host>:22",command="/bin/false" ssh-ed25519 AAAA...
-   ```
+## KEKCC + Jump-Host Quickstart
 
-3. **Configure your local `~/.ssh/config`** (use `IdentitiesOnly yes`, `ControlMaster no`, `ControlPath none`), unlock the key for a bounded window, and test:
-   ```bash
-   ssh-add -t 8h ~/.ssh/id_b2_ai
-   ssh b2-ai info
-   ```
+> Run all setup steps below yourself (never share your private SSH key or passphrase).
 
-## Allowed Commands (`ssh b2-ai <verb> ...`)
+### 1. Create a dedicated SSH key locally (or in WSL)
+Keep this key separate from your personal login key and protect it with a passphrase:
 
-| Command | Action |
-|---|---|
-| `info` | Show approved profiles (descriptions + SHA-256), limits, disk usage, campaigns, and exports |
-| `show-profile <profile>` | Read-only view of an approved profile's `steer_sim.py` and `steer_recon.py` |
-| `put-dec <camp>` | Upload `dec.dec` via `stdin` |
-| `put-campaign <camp> <split> <profile>` | Upload physics-only YAML via `stdin` (server pins steer/paths) |
-| `setup <camp> <split> [--exist-ok]` | Run `b2-run-sim setup` |
-| `submit <camp> <split> [--dry-run] [--failed]` | Submit or retry jobs within gate limits |
-| `status <camp> <split>` | Job counts, disk usage, and failed-job log tails |
-| `cancel <camp> <split>` | Cancel only jobs recorded in this split |
-| `export <camp> <split> [--merge] [--float32] [--allow-incomplete]` | Export ROOT trees to `exports/<split>/` (zstd, float64 by default) |
-| `fetch <camp> <relpath>` | Stream an exported `.parquet`/`.json` file to `stdout` |
-| `clean <camp> <split> [--exports]` | Delete split data/exports (blocked if jobs are active) |
+```bash
+chmod 700 ~/.ssh
+ssh-keygen -t ed25519 -f ~/.ssh/id_kekcc_ai -C "kekcc-ai"
+```
+
+### 2. Install `b2_run_sim` on KEKCC (Python 3.12 via CVMFS)
+KEKCC's system `python3` is 3.9, so build `.venv` from an official `basf2` CVMFS release (which ships Python 3.12 and works standalone without sourcing `b2setup` later):
+
+```bash
+git clone https://github.com/ethanlee20/b2_run_sim.git ~/b2_run_sim
+( source /cvmfs/belle.cern.ch/tools/b2setup release-11-00-01 </dev/null
+  python3 -m venv ~/b2_run_sim/.venv
+  ~/b2_run_sim/.venv/bin/pip install --upgrade pip
+  ~/b2_run_sim/.venv/bin/pip install -e "$HOME/b2_run_sim[parquet]"
+)
+```
+
+### 3. Initialize the gate and register reviewed steering profiles on KEKCC
+`gate init` automatically detects `/opt/lsf/conf/profile.lsf`, builds a 3-tier `dispatch.sh` (fast ~3s path for non-`submit` commands; full `b2setup` only on real `submit`), and runs fast self-checks (`--verify`):
+
+```bash
+GATE_CLI=~/b2_run_sim/.venv/bin/b2-run-sim
+
+# Official CVMFS release (or pass --setup-script ~/setup.bash for a custom local build)
+"$GATE_CLI" gate init \
+  --gate-dir ~/b2_ai_gate \
+  --work-dir ~/ai_work \
+  --b2-release release-11-00-01
+
+# Keep your editable master scripts in ~/b2_steering/ and register read-only snapshots:
+"$GATE_CLI" gate add-profile det_mumu --gate-dir ~/b2_ai_gate \
+  --sim ~/b2_steering/steer_sim_det.py \
+  --recon ~/b2_steering/steer_recon_det_mumu.py \
+  --description "Full-Geant4 detector sim + B->K*mumu recon"
+```
+
+### 4. Print SSH config & `authorized_keys` prefixes, paste them, and run `gate doctor`
+`gate ssh-config` is strictly read-only (it prints ready-to-paste blocks and never edits `~/.ssh/`):
+
+```bash
+"$GATE_CLI" gate ssh-config \
+  --user "$USER" \
+  --host login.cc.kek.jp \
+  --jump-host sshcc1.kek.jp \
+  --alias kekcc-ai \
+  --gate-dir ~/b2_ai_gate \
+  --raw
+```
+
+1. Paste the printed `Host kekcc-ai-jump` + `Host kekcc-ai` blocks into your local/WSL `~/.ssh/config` (`chmod 600 ~/.ssh/config`). Using a dedicated jump alias ensures `ProxyJump` never touches your personal key, and `ConnectTimeout 10` avoids stalls on slow round-robin nodes.
+2. On the **jump host** (`sshcc1.kek.jp`), prepend the printed jump prefix (`restrict,port-forwarding,permitopen="login.cc.kek.jp:22",command="/bin/false"`) to your `id_kekcc_ai.pub` line in `~/.ssh/authorized_keys`.
+3. On **KEKCC**, prepend the printed target prefix (`command=".../dispatch.sh",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,no-user-rc`) to your `id_kekcc_ai.pub` line in `~/.ssh/authorized_keys`.
+4. Verify the entire server stack in one command on KEKCC:
+
+```bash
+"$GATE_CLI" gate doctor --gate-dir ~/b2_ai_gate
+```
+
+### 5. Unlock for a bounded window and verify lockdown (local / WSL)
+Using a fixed `IdentityAgent` socket (`~/.ssh/b2_ai_agent.sock`) lets fresh non-interactive `wsl ssh kekcc-ai ...` calls reuse your 8-hour unlocked key cleanly:
+
+```bash
+# Unlock for 8 hours
+chmod 700 ~/.ssh && rm -f ~/.ssh/b2_ai_agent.sock
+ssh-agent -a ~/.ssh/b2_ai_agent.sock >/dev/null
+SSH_AUTH_SOCK=~/.ssh/b2_ai_agent.sock ssh-add -t 8h ~/.ssh/id_kekcc_ai
+
+# Verify allowed verb succeeds and shell / jump access are blocked
+ssh -o BatchMode=yes kekcc-ai info
+ssh -o BatchMode=yes kekcc-ai "bash -c id" || true   # must return ok=false
+ssh -o BatchMode=yes kekcc-ai-jump id || true       # must fail cleanly (/bin/false)
+```
+
+---
+
+## Allowed Commands (`ssh kekcc-ai <verb> ...`)
+
+| Command | Env tier | Action |
+|---|---|---|
+| `info` | Fast | Show `b2_release`, approved profiles (descriptions + SHA-256), limits, disk usage, campaigns, and exports |
+| `show-profile <profile>` | Fast | Read-only view of an approved profile's `steer_sim.py` and `steer_recon.py` |
+| `put-dec <camp>` | Fast | Upload `dec.dec` via `stdin` |
+| `put-campaign <camp> <split> <profile>` | Fast | Upload physics-only YAML via `stdin` (server pins steer/paths and `keep_sim: false`) |
+| `setup <camp> <split> [--exist-ok]` | Fast | Run `b2-run-sim setup` |
+| `status <camp> <split> [--no-bjobs]` | LSF | Job counts, disk usage, and failed-job log tails |
+| `cancel <camp> <split>` | LSF | Cancel only jobs recorded in this split |
+| `export <camp> <split> [--merge] [--float32] [--allow-incomplete] [--no-bjobs]` | LSF | Export ROOT trees to `exports/<split>/` (zstd, float64 by default) |
+| `fetch <camp> <relpath>` | Fast | Stream an exported `.parquet`/`.json` file to `stdout` |
+| `clean <camp> <split> [--exports]` | LSF | Delete split data/exports (blocked if jobs are active) |
+| `submit <camp> <split> [--dry-run] [--failed]` | LSF (`--dry-run`) / Full `basf2` | Submit or retry jobs within gate limits |
+
+## Daily Operation
+
+* **Revoke AI access immediately:** `SSH_AUTH_SOCK=~/.ssh/b2_ai_agent.sock ssh-add -D`
+* **Inspect audit trail (on KEKCC):** `tail -n 30 ~/b2_ai_gate/audit.log`
+* **Update a steering script (on KEKCC):** edit your master copy in `~/b2_steering/`, then promote it with `b2-run-sim gate add-profile <name> --gate-dir ~/b2_ai_gate --sim ... --recon ... --overwrite`
+* **Re-verify after updates (on KEKCC):** `b2-run-sim gate doctor --gate-dir ~/b2_ai_gate`

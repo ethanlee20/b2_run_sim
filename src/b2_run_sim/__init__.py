@@ -17,7 +17,7 @@ from .gate import (
     gate_dispatch,
     gate_init,
 )
-from .gate_admin import gate_doctor
+from .gate_admin import gate_doctor, gate_ssh_config
 from .model import (
     Campaign,
     CCDConfig,
@@ -54,4 +54,5 @@ __all__ = [
     "gate_add_profile",
     "gate_dispatch",
     "gate_doctor",
+    "gate_ssh_config",
 ]
