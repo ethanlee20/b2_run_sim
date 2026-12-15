@@ -7,7 +7,7 @@ import typer
 import yaml
 from pydantic import ValidationError
 
-from . import api, gate
+from . import api, gate, gate_admin
 from .model import Backend, ParquetCompression, format_error
 
 try:
@@ -210,6 +210,13 @@ def gate_init_cmd(
     max_retries: Annotated[int, typer.Option(min=0)] = 2,
     queue: Annotated[list[str] | None, typer.Option("--queue")] = None,
     overwrite: bool = False,
+    verify: Annotated[
+        bool,
+        typer.Option(
+            "--verify/--no-verify",
+            help="Run fast self-checks on dispatch.sh and lsf_profile.",
+        ),
+    ] = True,
 ) -> None:
     """Initialize a restricted AI gate directory and dispatch.sh wrapper."""
     _run(
@@ -227,6 +234,28 @@ def gate_init_cmd(
         max_retries=max_retries,
         allowed_queues=queue if queue else ["s", "l"],
         overwrite=overwrite,
+        verify=verify,
+    )
+
+
+@gate_app.command("doctor")
+def gate_doctor_cmd(
+    gate_dir: Path = gate.DEFAULT_GATE_DIR,
+    check_b2: Annotated[
+        bool,
+        typer.Option(
+            "--check-b2/--no-check-b2",
+            help="Test non-interactive basf2 environment loading (~25s).",
+        ),
+    ] = True,
+    authorized_keys: Path | None = None,
+) -> None:
+    """Run read-only diagnostics on an initialized AI gate."""
+    _run(
+        gate_admin.gate_doctor,
+        gate_dir=gate_dir,
+        check_b2=check_b2,
+        authorized_keys=authorized_keys,
     )
 
 

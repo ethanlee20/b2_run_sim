@@ -11,7 +11,13 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from b2_run_sim import GateConfig, gate_add_profile, gate_dispatch, gate_init
+from b2_run_sim import (
+    GateConfig,
+    gate_add_profile,
+    gate_dispatch,
+    gate_doctor,
+    gate_init,
+)
 from b2_run_sim.cli import app
 from b2_run_sim.model import Trial
 
@@ -369,6 +375,7 @@ def test_dispatch_sh_three_tier_env_loading(
         b2_release="release-11-00-01",
         b2_tools=b2_tools,
         lsf_profile=lsf_prof,
+        verify=False,
     )
     dispatch = gd / "dispatch.sh"
 
@@ -425,6 +432,7 @@ def test_dispatch_sh_three_tier_env_loading(
         setup_script=custom_setup,
         lsf_profile=lsf_prof,
         overwrite=True,
+        verify=False,
     )
     assert run_cmd("status c1 s") == ["lsf"]
     assert run_cmd("submit c1 s") == ["lsf", "custom"]
@@ -488,3 +496,196 @@ def test_enriched_info_and_show_profile(tmp_path: Path):
         "show-profile ../audit.log",
     ):
         assert _disp(gd, bad)[0] == 1
+
+
+def test_gate_doctor_and_init_verify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Uninitialized dir fails config check cleanly
+    missing = gate_doctor(tmp_path / "nope")
+    assert not missing["ok"] and missing["checks"][0]["name"] == "config"
+    assert missing["checks"][0]["status"] == "fail"
+
+    gd, wd = tmp_path / "gate", tmp_path / "work"
+    res = gate_init(
+        gate_dir=gd, work_dir=wd, auto_lsf_profile=False, verify=True
+    )
+    assert res["ok"] and isinstance(res["verification"], list)
+    dispatch_sh = Path(res["dispatch_script"])
+    ak = tmp_path / "authorized_keys"
+
+    def by_name(report: dict) -> dict[str, dict[str, str]]:
+        return {c["name"]: c for c in report["checks"]}
+
+    # No profiles and missing authorized_keys -> warnings, not failures
+    doc0 = gate_doctor(gd, check_b2=False, authorized_keys=ak)
+    assert doc0["ok"]
+    c0 = by_name(doc0)
+    assert c0["profiles"]["status"] == "warn"
+    assert c0["authorized_keys"]["status"] == "warn"
+
+    # Register a profile + test authorized_keys parsing variants
+    sim, rec = tmp_path / "sim.py", tmp_path / "recon.py"
+    sim.write_text("# sim\n", encoding="utf-8")
+    rec.write_text("# rec\n", encoding="utf-8")
+    gate_add_profile(gd, "det_mu", sim, rec, description="mu")
+
+    # Missing no-user-rc -> warn
+    ak.write_text(
+        f'command="{dispatch_sh}",no-port-forwarding,no-X11-forwarding,'
+        "no-agent-forwarding,no-pty ssh-ed25519 AAAAC3Nza test\n",
+        encoding="utf-8",
+    )
+    c1 = by_name(gate_doctor(gd, check_b2=False, authorized_keys=ak))
+    assert c1["profiles"]["status"] == "pass"
+    assert c1["authorized_keys"]["status"] == "warn"
+    assert "no-user-rc" in c1["authorized_keys"]["detail"]
+
+    # Full prefix from gate_init -> pass
+    ak.write_text(
+        f"{res['authorized_keys_prefix']} ssh-ed25519 AAAAC3Nza test\n",
+        encoding="utf-8",
+    )
+    c2 = by_name(gate_doctor(gd, check_b2=False, authorized_keys=ak))
+    assert c2["authorized_keys"]["status"] == "pass"
+
+    # OpenSSH `restrict` shorthand -> pass; re-enabling port-forwarding -> warn
+    ak.write_text(
+        f'restrict,command="{dispatch_sh}" ssh-ed25519 AAAAC3Nza test\n',
+        encoding="utf-8",
+    )
+    assert (
+        by_name(gate_doctor(gd, check_b2=False, authorized_keys=ak))[
+            "authorized_keys"
+        ]["status"]
+        == "pass"
+    )
+    ak.write_text(
+        f'restrict,port-forwarding,command="{dispatch_sh}" '
+        "ssh-ed25519 AAAAC3Nza test\n",
+        encoding="utf-8",
+    )
+    c3 = by_name(gate_doctor(gd, check_b2=False, authorized_keys=ak))
+    assert c3["authorized_keys"]["status"] == "warn"
+    assert "port-forwarding" in c3["authorized_keys"]["detail"]
+
+    # CLI gate doctor exits 0 on pass and 1 on disk failure
+    runner = CliRunner()
+    r_ok = runner.invoke(
+        app,
+        [
+            "gate",
+            "doctor",
+            "--gate-dir",
+            str(gd),
+            "--no-check-b2",
+            "--authorized-keys",
+            str(ak),
+        ],
+    )
+    assert r_ok.exit_code == 0 and json.loads(r_ok.output)["ok"]
+
+    monkeypatch.setattr("b2_run_sim.gate_admin._disk_pct", lambda _: 95.0)
+    r_fail = runner.invoke(
+        app,
+        [
+            "gate",
+            "doctor",
+            "--gate-dir",
+            str(gd),
+            "--no-check-b2",
+            "--authorized-keys",
+            str(ak),
+        ],
+    )
+    assert r_fail.exit_code == 1
+    assert not json.loads(r_fail.output)["ok"]
+
+    # gate_init(verify=True) surfaces core verification failure loudly
+    monkeypatch.setattr(
+        "b2_run_sim.gate_admin._check_dispatch_allow",
+        lambda _: {
+            "name": "dispatch_allow",
+            "status": "fail",
+            "detail": "broken python",
+        },
+    )
+    with pytest.raises(RuntimeError, match="broken python"):
+        gate_init(
+            gate_dir=gd,
+            work_dir=wd,
+            auto_lsf_profile=False,
+            overwrite=True,
+            verify=True,
+        )
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or shutil.which("bash") is None,
+    reason="POSIX bash test for gate_doctor",
+)
+def test_gate_doctor_posix_end_to_end(tmp_path: Path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("bsub", "bjobs", "bkill", "basf2"):
+        p = bin_dir / tool
+        p.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    lsf_prof = tmp_path / "profile.lsf"
+    lsf_prof.write_text(
+        f'export LSF_ENVDIR="{tmp_path}"\nexport PATH="{bin_dir}:$PATH"\n',
+        encoding="utf-8",
+    )
+    b2_tools = tmp_path / "b2setup"
+    b2_tools.write_text(f'export PATH="{bin_dir}:$PATH"\n', encoding="utf-8")
+
+    gd, wd = tmp_path / "gate", tmp_path / "work"
+    res = gate_init(
+        gate_dir=gd,
+        work_dir=wd,
+        b2_release="release-11-00-01",
+        b2_tools=b2_tools,
+        lsf_profile=lsf_prof,
+        verify=True,
+    )
+    assert res["ok"]
+    assert all(c["status"] == "pass" for c in res["verification"])
+
+    sim, rec = tmp_path / "sim.py", tmp_path / "recon.py"
+    sim.write_text("# sim\n", encoding="utf-8")
+    rec.write_text("# rec\n", encoding="utf-8")
+    gate_add_profile(gd, "det_mu", sim, rec, description="mu")
+
+    ak = tmp_path / "authorized_keys"
+    ak.write_text(
+        f"{res['authorized_keys_prefix']} ssh-ed25519 AAAAC3Nza test\n",
+        encoding="utf-8",
+    )
+    doc = gate_doctor(gd, check_b2=True, authorized_keys=ak)
+    assert doc["ok"]
+    checks = {c["name"]: c["status"] for c in doc["checks"]}
+    for name in (
+        "config",
+        "permissions",
+        "disk",
+        "profiles",
+        "dispatch_allow",
+        "dispatch_deny",
+        "lsf_env",
+        "basf2_env",
+        "authorized_keys",
+    ):
+        assert checks[name] == "pass", f"{name} -> {checks[name]}"
+
+    # Broken LSF profile (missing LSF_ENVDIR) fails verification loudly
+    bad_lsf = tmp_path / "bad_lsf"
+    bad_lsf.write_text("unset LSF_ENVDIR\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="LSF_ENVDIR"):
+        gate_init(
+            gate_dir=gd,
+            work_dir=wd,
+            lsf_profile=bad_lsf,
+            overwrite=True,
+            verify=True,
+        )

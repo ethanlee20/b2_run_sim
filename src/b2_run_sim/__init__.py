@@ -17,6 +17,7 @@ from .gate import (
     gate_dispatch,
     gate_init,
 )
+from .gate_admin import gate_doctor
 from .model import (
     Campaign,
     CCDConfig,
@@ -52,4 +53,5 @@ __all__ = [
     "gate_init",
     "gate_add_profile",
     "gate_dispatch",
+    "gate_doctor",
 ]

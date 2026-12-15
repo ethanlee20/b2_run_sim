@@ -22,6 +22,8 @@ Run autonomous `b2_run_sim` Monte Carlo campaigns over a dedicated SSH key with 
    b2-run-sim gate add-profile my_profile \
      --sim ./steer_sim.py --recon ./steer_recon.py \
      --description "Reviewed MC steering scripts"
+
+   b2-run-sim gate doctor --gate-dir ~/b2_ai_gate
    ```
    `gate init` prints the `authorized_keys_prefix` to prepend to your `.pub` key in `~/.ssh/authorized_keys` on the compute server:
    ```text

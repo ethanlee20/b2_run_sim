@@ -297,6 +297,7 @@ def gate_init(
     max_retries: int = 2,
     allowed_queues: list[str] | None = None,
     overwrite: bool = False,
+    verify: bool = True,
 ) -> dict[str, Any]:
     """Create ``gate.yaml``, ``work_dir``, and SSH forced-command wrapper."""
     gd = Path(gate_dir).expanduser().resolve()
@@ -371,6 +372,11 @@ def gate_init(
             os.chmod(p, mode)
         except OSError:
             pass
+    verification: list[dict[str, str]] = []
+    if verify:
+        from .gate_admin import verify_gate_core
+
+        verification = verify_gate_core(gd)
     return {
         "ok": True,
         "gate_dir": str(gd),
@@ -379,6 +385,7 @@ def gate_init(
         "lsf_profile": lsf_s,
         "b2_release": b2_release,
         "setup_script": setup_s,
+        "verification": verification,
         "authorized_keys_prefix": (
             f'command="{dispatch}",no-port-forwarding,'
             "no-X11-forwarding,no-agent-forwarding,no-pty,no-user-rc"
