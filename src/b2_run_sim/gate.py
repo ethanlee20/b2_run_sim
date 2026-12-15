@@ -40,7 +40,13 @@ from .runner import query_lsf, refresh_run
 
 DEFAULT_GATE_DIR = Path("~/b2_ai_gate")
 DEFAULT_WORK_DIR = Path("~/ai_work")
+DEFAULT_B2_TOOLS = Path("/cvmfs/belle.cern.ch/tools/b2setup")
+DEFAULT_LSF_PROFILES = (
+    Path("/opt/lsf/conf/profile.lsf"),
+    Path("/etc/profile.d/lsf.sh"),
+)
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+RELEASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 FETCH_EXTS = frozenset({".parquet", ".json"})
 ALLOWED_VERBS = frozenset(
     {
@@ -83,6 +89,9 @@ class GateConfig(BaseModel):
     gate_dir: str
     work_dir: str
     setup_script: str | None = None
+    b2_release: str | None = None
+    b2_tools: str | None = None
+    lsf_profile: str | None = None
     max_jobs_per_split: PositiveInt = 500
     max_events_per_split: PositiveInt = 3_000_000
     max_disk_pct: float = Field(default=80.0, gt=0.0, le=99.0)
@@ -90,7 +99,7 @@ class GateConfig(BaseModel):
     allowed_queues: list[str] = Field(default_factory=lambda: ["s", "l"])
 
     @model_validator(mode="after")
-    def _check_separate_dirs(self) -> GateConfig:
+    def _check_config(self) -> GateConfig:
         gd = Path(self.gate_dir).expanduser().resolve()
         wd = Path(self.work_dir).expanduser().resolve()
         for protected in (gd, (Path.home() / ".ssh").resolve()):
@@ -100,6 +109,12 @@ class GateConfig(BaseModel):
                 or protected.is_relative_to(wd)
             ):
                 raise ValueError(f"work_dir ({wd}) must not overlap {protected}")
+        if self.setup_script and self.b2_release:
+            raise ValueError("Specify at most one of setup_script or b2_release")
+        if self.b2_release and not RELEASE_RE.match(self.b2_release):
+            raise ValueError(f"Invalid b2_release: {self.b2_release!r}")
+        if self.b2_tools and not self.b2_release:
+            raise ValueError("b2_tools requires b2_release")
         return self
 
     @classmethod
@@ -183,11 +198,81 @@ def _active_jids(run_dir: Path) -> list[str]:
 
 # --- Human setup (never reachable over the restricted SSH key) --------------
 
+def _detect_lsf_profile() -> str | None:
+    for candidate in DEFAULT_LSF_PROFILES:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _render_dispatch(
+    *,
+    python_exe: str,
+    gate_dir: Path,
+    lsf_profile: str | None,
+    setup_script: str | None,
+    b2_release: str | None,
+    b2_tools: str | None,
+) -> str:
+    q = shlex.quote
+    return "\n".join(
+        [
+            "#!/usr/bin/env bash",
+            f"LSF_PROFILE={q(lsf_profile) if lsf_profile else ''}",
+            f"B2_SETUP={q(setup_script) if setup_script else ''}",
+            f"B2_RELEASE={q(b2_release) if b2_release else ''}",
+            f"B2_TOOLS={q(b2_tools) if b2_tools else ''}",
+            'CMD="${SSH_ORIGINAL_COMMAND:-}"',
+            'CMD="${CMD#"${CMD%%[![:space:]]*}"}"',
+            "",
+            "load_lsf() {",
+            '  [ -n "$LSF_PROFILE" ] && [ -f "$LSF_PROFILE" ]'
+            ' && source "$LSF_PROFILE" </dev/null >/dev/null 2>&1',
+            "}",
+            "",
+            "load_b2() {",
+            '  if [ -n "$B2_SETUP" ] && [ -f "$B2_SETUP" ]; then',
+            '    source "$B2_SETUP" </dev/null >/dev/null 2>&1',
+            '  elif [ -n "$B2_RELEASE" ] && [ -f "$B2_TOOLS" ]; then',
+            '    source "$B2_TOOLS" "$B2_RELEASE" </dev/null >/dev/null 2>&1',
+            "  fi",
+            "}",
+            "",
+            'case "$CMD" in',
+            '  ""|info|put-dec[[:space:]]*|put-campaign[[:space:]]*'
+            "|setup[[:space:]]*|fetch[[:space:]]*)",
+            "    ;;",
+            "  status[[:space:]]*|cancel[[:space:]]*"
+            "|export[[:space:]]*|clean[[:space:]]*)",
+            "    load_lsf",
+            "    ;;",
+            "  submit[[:space:]]*)",
+            "    load_lsf",
+            '    case " $CMD " in',
+            "      *[[:space:]]--dry-run[[:space:]]*) ;;",
+            "      *) load_b2 ;;",
+            "    esac",
+            "    ;;",
+            "  *)",
+            "    ;;",
+            "esac",
+            "",
+            f"exec {q(python_exe)} -m b2_run_sim.cli gate dispatch"
+            f" --gate-dir {q(str(gate_dir))}",
+            "",
+        ]
+    )
+
+
 def gate_init(
     *,
     gate_dir: Path | str = DEFAULT_GATE_DIR,
     work_dir: Path | str = DEFAULT_WORK_DIR,
     setup_script: Path | str | None = None,
+    b2_release: str | None = None,
+    b2_tools: Path | str | None = None,
+    lsf_profile: Path | str | None = None,
+    auto_lsf_profile: bool = True,
     max_jobs_per_split: int = 500,
     max_events_per_split: int = 3_000_000,
     max_disk_pct: float = 80.0,
@@ -200,13 +285,44 @@ def gate_init(
     wd = Path(work_dir).expanduser().resolve()
     if (gd / "gate.yaml").exists() and not overwrite:
         raise FileExistsError(f"Gate already exists: {gd / 'gate.yaml'}")
+    if setup_script and b2_release:
+        raise ValueError("Specify at most one of setup_script or b2_release")
+    if b2_tools and not b2_release:
+        raise ValueError("b2_tools requires b2_release")
+
     setup_s = str(Path(setup_script).expanduser().resolve()) if setup_script else None
     if setup_s and not Path(setup_s).is_file():
         raise FileNotFoundError(f"setup_script not found: {setup_s}")
+
+    b2_tools_s: str | None = None
+    if b2_release is not None:
+        if not RELEASE_RE.match(b2_release):
+            raise ValueError(f"Invalid b2_release: {b2_release!r}")
+        tools_p = Path(
+            b2_tools if b2_tools is not None else DEFAULT_B2_TOOLS
+        ).expanduser().resolve()
+        if not tools_p.is_file():
+            raise FileNotFoundError(f"b2setup not found: {tools_p}")
+        b2_tools_s = str(tools_p)
+
+    lsf_s: str | None
+    if lsf_profile is not None and str(lsf_profile) != "":
+        lsf_p = Path(lsf_profile).expanduser().resolve()
+        if not lsf_p.is_file():
+            raise FileNotFoundError(f"lsf_profile not found: {lsf_p}")
+        lsf_s = str(lsf_p)
+    elif lsf_profile is None and auto_lsf_profile:
+        lsf_s = _detect_lsf_profile()
+    else:
+        lsf_s = None
+
     cfg = GateConfig(
         gate_dir=str(gd),
         work_dir=str(wd),
         setup_script=setup_s,
+        b2_release=b2_release,
+        b2_tools=b2_tools_s,
+        lsf_profile=lsf_s,
         max_jobs_per_split=max_jobs_per_split,
         max_events_per_split=max_events_per_split,
         max_disk_pct=max_disk_pct,
@@ -217,25 +333,19 @@ def gate_init(
     wd.mkdir(parents=True, exist_ok=True)
     atomic_write(gd / "gate.yaml", yaml.safe_dump(cfg.model_dump(), sort_keys=False))
 
-    q = shlex.quote
     # Preserve the venv symlink basename so Python still discovers pyvenv.cfg!
     py_path = Path(sys.executable)
     py = str(py_path.parent.resolve() / py_path.name)
     dispatch = gd / "dispatch.sh"
     atomic_write(
         dispatch,
-        "\n".join(
-            [
-                "#!/usr/bin/env bash",
-                f"B2_SETUP={q(setup_s) if setup_s else ''}",
-                'case "${SSH_ORIGINAL_COMMAND:-}" in',
-                '  ""|info|fetch\\ *) ;;',
-                '  *) [ -n "$B2_SETUP" ] && [ -f "$B2_SETUP" ] &&'
-                ' source "$B2_SETUP" >/dev/null 2>&1 ;;',
-                "esac",
-                f"exec {q(py)} -m b2_run_sim.cli gate dispatch --gate-dir {q(str(gd))}",
-                "",
-            ]
+        _render_dispatch(
+            python_exe=py,
+            gate_dir=gd,
+            lsf_profile=lsf_s,
+            setup_script=setup_s,
+            b2_release=b2_release,
+            b2_tools=b2_tools_s,
         ),
     )
     for p, mode in ((gd, 0o700), (gd / "gate.yaml", 0o600), (dispatch, 0o700)):
@@ -248,9 +358,12 @@ def gate_init(
         "gate_dir": str(gd),
         "work_dir": str(wd),
         "dispatch_script": str(dispatch),
+        "lsf_profile": lsf_s,
+        "b2_release": b2_release,
+        "setup_script": setup_s,
         "authorized_keys_prefix": (
             f'command="{dispatch}",no-port-forwarding,'
-            "no-X11-forwarding,no-agent-forwarding,no-pty"
+            "no-X11-forwarding,no-agent-forwarding,no-pty,no-user-rc"
         ),
     }
 

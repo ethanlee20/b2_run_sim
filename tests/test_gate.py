@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -230,3 +233,197 @@ def test_cli_smoke(tmp_path: Path):
         app, ["gate", "dispatch", "--gate-dir", str(gd), "--command", "info"]
     )
     assert r3.exit_code == 0 and "p1" in json.loads(r3.output)["profiles"]
+
+    b2_tools = tmp_path / "b2setup"
+    b2_tools.write_text("# stub\n", encoding="utf-8")
+    r4 = runner.invoke(
+        app,
+        [
+            "gate",
+            "init",
+            "--gate-dir",
+            str(gd),
+            "--work-dir",
+            str(wd),
+            "--b2-release",
+            "release-11-00-01",
+            "--b2-tools",
+            str(b2_tools),
+            "--no-lsf",
+            "--overwrite",
+        ],
+    )
+    assert r4.exit_code == 0
+    out4 = json.loads(r4.output)
+    assert out4["b2_release"] == "release-11-00-01" and out4["lsf_profile"] is None
+
+
+def test_init_env_options_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    gd, wd = tmp_path / "gate", tmp_path / "work"
+    b2_tools = tmp_path / "b2setup"
+    lsf_prof = tmp_path / "profile.lsf"
+    setup_sh = tmp_path / "setup.bash"
+    for p in (b2_tools, lsf_prof, setup_sh):
+        p.write_text("# stub\n", encoding="utf-8")
+
+    # Reject conflicting / invalid options
+    with pytest.raises(ValueError, match="at most one"):
+        gate_init(
+            gate_dir=gd,
+            work_dir=wd,
+            setup_script=setup_sh,
+            b2_release="release-11-00-01",
+            b2_tools=b2_tools,
+        )
+    with pytest.raises(ValueError, match="requires b2_release"):
+        gate_init(gate_dir=gd, work_dir=wd, b2_tools=b2_tools)
+    for bad_rel in ("rel;id", "bad release", "../rel"):
+        with pytest.raises(ValueError, match="Invalid b2_release"):
+            gate_init(
+                gate_dir=gd,
+                work_dir=wd,
+                b2_release=bad_rel,
+                b2_tools=b2_tools,
+            )
+    with pytest.raises(FileNotFoundError, match="b2setup not found"):
+        gate_init(
+            gate_dir=gd,
+            work_dir=wd,
+            b2_release="release-11-00-01",
+            b2_tools=tmp_path / "missing_b2setup",
+        )
+    with pytest.raises(FileNotFoundError, match="lsf_profile not found"):
+        gate_init(
+            gate_dir=gd,
+            work_dir=wd,
+            lsf_profile=tmp_path / "missing_lsf",
+        )
+
+    # Auto-detection of LSF profile + official b2_release
+    monkeypatch.setattr(
+        "b2_run_sim.gate._detect_lsf_profile", lambda: str(lsf_prof)
+    )
+    res = gate_init(
+        gate_dir=gd,
+        work_dir=wd,
+        b2_release="release-11-00-01",
+        b2_tools=b2_tools,
+    )
+    assert res["ok"]
+    assert res["lsf_profile"] == str(lsf_prof)
+    assert res["b2_release"] == "release-11-00-01"
+    assert res["setup_script"] is None
+    assert "no-user-rc" in res["authorized_keys_prefix"]
+
+    cfg = GateConfig.load(gd)
+    assert cfg.b2_release == "release-11-00-01"
+    assert cfg.b2_tools == str(b2_tools.resolve())
+    assert cfg.lsf_profile == str(lsf_prof)
+
+    # Disabling auto-detection leaves lsf_profile as None
+    res2 = gate_init(
+        gate_dir=gd,
+        work_dir=wd,
+        auto_lsf_profile=False,
+        overwrite=True,
+    )
+    assert res2["lsf_profile"] is None
+
+    # Legacy gate.yaml without the new optional fields still loads cleanly
+    legacy = {
+        "gate_dir": str(gd),
+        "work_dir": str(wd),
+        "setup_script": None,
+        "max_jobs_per_split": 100,
+    }
+    (gd / "gate.yaml").write_text(yaml.safe_dump(legacy), encoding="utf-8")
+    loaded = GateConfig.load(gd)
+    assert loaded.b2_release is None and loaded.lsf_profile is None
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or shutil.which("bash") is None,
+    reason="POSIX bash test for dispatch.sh",
+)
+def test_dispatch_sh_three_tier_env_loading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    true_bin = shutil.which("true")
+    assert true_bin is not None
+    monkeypatch.setattr("b2_run_sim.gate.sys.executable", true_bin)
+
+    trace = tmp_path / "trace.log"
+    lsf_prof = tmp_path / "profile.lsf"
+    b2_tools = tmp_path / "b2setup"
+    custom_setup = tmp_path / "setup.bash"
+    lsf_prof.write_text(f'echo "lsf" >> "{trace}"\n', encoding="utf-8")
+    b2_tools.write_text(f'echo "b2:$1" >> "{trace}"\n', encoding="utf-8")
+    custom_setup.write_text(f'echo "custom" >> "{trace}"\n', encoding="utf-8")
+
+    gd, wd = tmp_path / "gate", tmp_path / "work"
+    gate_init(
+        gate_dir=gd,
+        work_dir=wd,
+        b2_release="release-11-00-01",
+        b2_tools=b2_tools,
+        lsf_profile=lsf_prof,
+    )
+    dispatch = gd / "dispatch.sh"
+
+    def run_cmd(raw: str) -> list[str]:
+        trace.unlink(missing_ok=True)
+        env = {**os.environ, "SSH_ORIGINAL_COMMAND": raw}
+        proc = subprocess.run(
+            ["bash", str(dispatch)], env=env, capture_output=True, check=False
+        )
+        assert proc.returncode == 0
+        return (
+            trace.read_text("utf-8").splitlines() if trace.is_file() else []
+        )
+
+    # Tier 1: pure Python + blocked/unknown verbs load neither LSF nor basf2
+    for cmd in (
+        "",
+        "info",
+        "put-dec c1",
+        "put-campaign c1 s p",
+        "setup c1 s",
+        "fetch c1 s/det.parquet",
+        "bash -c id",
+    ):
+        assert run_cmd(cmd) == [], f"Unexpected env load for {cmd!r}"
+
+    # Tier 2: LSF control/query + submit --dry-run load LSF only
+    for cmd in (
+        "status c1 s",
+        "cancel c1 s",
+        "export c1 s --merge",
+        "clean c1 s",
+        "submit c1 s --dry-run",
+        "  submit c1 s --dry-run",
+    ):
+        assert run_cmd(cmd) == ["lsf"], f"Unexpected env load for {cmd!r}"
+
+    # Tier 3: real submit loads LSF + b2setup (including campaign containing --dry-run)
+    for cmd in (
+        "submit c1 s",
+        "submit c1 s --failed",
+        "submit my--dry-run s",
+    ):
+        assert run_cmd(cmd) == [
+            "lsf",
+            "b2:release-11-00-01",
+        ], f"Unexpected env load for {cmd!r}"
+
+    # Custom --setup-script works identically on Tier 2 vs Tier 3
+    gate_init(
+        gate_dir=gd,
+        work_dir=wd,
+        setup_script=custom_setup,
+        lsf_profile=lsf_prof,
+        overwrite=True,
+    )
+    assert run_cmd("status c1 s") == ["lsf"]
+    assert run_cmd("submit c1 s") == ["lsf", "custom"]

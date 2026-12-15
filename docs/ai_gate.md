@@ -15,7 +15,9 @@ Run autonomous `b2_run_sim` Monte Carlo campaigns over a dedicated SSH key with 
 
 2. **Initialize the gate and register reviewed steering scripts on the compute server:**
    ```bash
-   b2-run-sim gate init --gate-dir ~/b2_ai_gate --work-dir ~/ai_work --setup-script ~/setup.bash
+   # Official CVMFS basf2 release (auto-detects /opt/lsf/conf/profile.lsf):
+   b2-run-sim gate init --gate-dir ~/b2_ai_gate --work-dir ~/ai_work --b2-release release-11-00-01
+   # Or use --setup-script ~/setup.bash for a custom local basf2 build.
 
    b2-run-sim gate add-profile my_profile \
      --sim ./steer_sim.py --recon ./steer_recon.py \
@@ -23,7 +25,7 @@ Run autonomous `b2_run_sim` Monte Carlo campaigns over a dedicated SSH key with 
    ```
    `gate init` prints the `authorized_keys_prefix` to prepend to your `.pub` key in `~/.ssh/authorized_keys` on the compute server:
    ```text
-   command="/path/to/b2_ai_gate/dispatch.sh",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA...
+   command="/path/to/b2_ai_gate/dispatch.sh",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,no-user-rc ssh-ed25519 AAAA...
    ```
    If using a jump host, restrict the key there too:
    ```text
