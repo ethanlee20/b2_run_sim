@@ -187,12 +187,19 @@ def _check_parquet_deps(dispatch_sh: Path) -> dict[str, str]:
     )
 
 
-def _run_dispatch(
-    dispatch_sh: Path, command: str, timeout: int = 30
+def _posix_bash_available() -> bool:
+    return os.name != "nt" and shutil.which("bash") is not None
+
+
+def _run_bash(
+    args: list[str],
+    *,
+    timeout: int,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "SSH_ORIGINAL_COMMAND": command}
+    env = os.environ if extra_env is None else {**os.environ, **extra_env}
     return subprocess.run(
-        ["bash", str(dispatch_sh)],
+        ["bash", *args],
         env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -202,75 +209,65 @@ def _run_dispatch(
     )
 
 
-def _check_dispatch_allow(dispatch_sh: Path) -> dict[str, str]:
-    if os.name == "nt" or shutil.which("bash") is None:
-        return _check(
-            "dispatch_allow", "skip", "POSIX bash check skipped on Windows"
-        )
+def _check_dispatch_cmd(
+    dispatch_sh: Path,
+    *,
+    name: str,
+    command: str,
+    expect_ok: bool,
+) -> dict[str, str]:
+    if not _posix_bash_available():
+        return _check(name, "skip", "POSIX bash check skipped on Windows")
     if not dispatch_sh.is_file():
-        return _check("dispatch_allow", "fail", f"Missing {dispatch_sh}")
+        return _check(name, "fail", f"Missing {dispatch_sh}")
     try:
-        proc = _run_dispatch(dispatch_sh, "info")
-    except subprocess.TimeoutExpired:
-        return _check(
-            "dispatch_allow", "fail", "dispatch.sh info timed out (30s)"
+        proc = _run_bash(
+            [str(dispatch_sh)],
+            timeout=30,
+            extra_env={"SSH_ORIGINAL_COMMAND": command},
         )
-    if proc.returncode != 0:
+    except subprocess.TimeoutExpired:
+        return _check(name, "fail", f"dispatch.sh `{command}` timed out (30s)")
+
+    if expect_ok and proc.returncode != 0:
         msg = (proc.stderr or proc.stdout).strip()[:200]
         return _check(
-            "dispatch_allow",
-            "fail",
-            f"dispatch.sh info exited {proc.returncode}: {msg}",
+            name, "fail", f"dispatch.sh `{command}` exited {proc.returncode}: {msg}"
+        )
+    if not expect_ok and proc.returncode == 0:
+        return _check(
+            name, "fail", f"SECURITY ERROR: dispatch.sh allowed `{command}`!"
         )
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        return _check(
-            "dispatch_allow", "fail", f"Invalid JSON from info: {exc}"
+        msg = (proc.stderr or proc.stdout).strip()[:160]
+        return _check(name, "fail", f"Invalid JSON ({exc}): {msg}")
+
+    if bool(data.get("ok")) is expect_ok:
+        detail = (
+            f"{command} returned ok=true ({len(data.get('profiles', []))} profiles)"
+            if expect_ok
+            else f"{command} rejected cleanly"
         )
-    if not data.get("ok"):
-        return _check("dispatch_allow", "fail", f"info returned ok=false: {data}")
-    n_prof = len(data.get("profiles", []))
-    return _check(
-        "dispatch_allow", "pass", f"info returned ok=true ({n_prof} profiles)"
+        return _check(name, "pass", detail)
+    return _check(name, "fail", f"Unexpected response: {data}")
+
+
+def _check_dispatch_allow(dispatch_sh: Path) -> dict[str, str]:
+    return _check_dispatch_cmd(
+        dispatch_sh, name="dispatch_allow", command="info", expect_ok=True
     )
 
 
 def _check_dispatch_deny(dispatch_sh: Path) -> dict[str, str]:
-    if os.name == "nt" or shutil.which("bash") is None:
-        return _check(
-            "dispatch_deny", "skip", "POSIX bash check skipped on Windows"
-        )
-    if not dispatch_sh.is_file():
-        return _check("dispatch_deny", "fail", f"Missing {dispatch_sh}")
-    try:
-        proc = _run_dispatch(dispatch_sh, "bash -c id")
-    except subprocess.TimeoutExpired:
-        return _check(
-            "dispatch_deny", "fail", "dispatch.sh timed out on blocked verb"
-        )
-    if proc.returncode == 0:
-        return _check(
-            "dispatch_deny",
-            "fail",
-            "SECURITY ERROR: dispatch.sh allowed `bash -c id`!",
-        )
-    try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return _check(
-            "dispatch_deny",
-            "fail",
-            f"Non-JSON rejection (exit {proc.returncode}): "
-            f"{(proc.stderr or proc.stdout).strip()[:160]}",
-        )
-    if data.get("ok") is False:
-        return _check("dispatch_deny", "pass", "bash -c id rejected cleanly")
-    return _check("dispatch_deny", "fail", f"Unexpected response: {data}")
+    return _check_dispatch_cmd(
+        dispatch_sh, name="dispatch_deny", command="bash -c id", expect_ok=False
+    )
 
 
 def _check_lsf_env(cfg: GateConfig) -> dict[str, str]:
-    if os.name == "nt" or shutil.which("bash") is None:
+    if not _posix_bash_available():
         return _check("lsf_env", "skip", "POSIX LSF check skipped on Windows")
     if not cfg.lsf_profile:
         found = [c for c in ("bsub", "bjobs", "bkill") if shutil.which(c)]
@@ -292,14 +289,7 @@ def _check_lsf_env(cfg: GateConfig) -> dict[str, str]:
         '"$(command -v bjobs || true)" "$(command -v bkill || true)"'
     )
     try:
-        proc = subprocess.run(
-            ["bash", "-c", probe, "_", cfg.lsf_profile],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
+        proc = _run_bash(["-c", probe, "_", cfg.lsf_profile], timeout=15)
     except subprocess.TimeoutExpired:
         return _check("lsf_env", "fail", "Sourcing lsf_profile timed out (15s)")
     parts = (proc.stdout.strip().splitlines() or [""])[-1].split("|")
@@ -328,7 +318,7 @@ def _check_lsf_env(cfg: GateConfig) -> dict[str, str]:
 
 
 def _check_basf2_env(cfg: GateConfig, *, check_b2: bool = True) -> dict[str, str]:
-    if os.name == "nt" or shutil.which("bash") is None:
+    if not _posix_bash_available():
         return _check(
             "basf2_env", "skip", "POSIX basf2 check skipped on Windows"
         )
@@ -339,8 +329,7 @@ def _check_basf2_env(cfg: GateConfig, *, check_b2: bool = True) -> dict[str, str
             return _check(
                 "basf2_env", "fail", f"setup_script not found: {cfg.setup_script}"
             )
-        cmd = [
-            "bash",
+        bash_args = [
             "-c",
             'source "$1" </dev/null >/dev/null 2>&1; command -v basf2 || true',
             "_",
@@ -352,8 +341,7 @@ def _check_basf2_env(cfg: GateConfig, *, check_b2: bool = True) -> dict[str, str
             return _check(
                 "basf2_env", "fail", f"b2setup not found: {cfg.b2_tools}"
             )
-        cmd = [
-            "bash",
+        bash_args = [
             "-c",
             'source "$1" "$2" </dev/null >/dev/null 2>&1; '
             "command -v basf2 || true",
@@ -368,14 +356,7 @@ def _check_basf2_env(cfg: GateConfig, *, check_b2: bool = True) -> dict[str, str
         )
 
     try:
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=90,
-            check=False,
-        )
+        proc = _run_bash(bash_args, timeout=90)
     except subprocess.TimeoutExpired:
         return _check(
             "basf2_env",

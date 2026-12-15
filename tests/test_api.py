@@ -208,15 +208,24 @@ def test_job_ledger_state_machine_and_lsf_polling(
     refresh_run(run_dir, query_lsf_queue=False)
     assert Trial.load(t0_dir).jobs[1].state == "failed"
 
-    # Mocked bjobs: 1001 RUN, 1003 PEND, 1004 vanished (SIGKILL/OOM)
+    # Mocked bjobs (-a -o "jobid stat" -noheader -u <user>):
+    # 1001 RUN, 1003 PEND, 9999 unrelated job ignored, 1004 vanished
+    seen_cmd: list[list[str]] = []
     fake_bjobs = subprocess.CompletedProcess(
         args=["bjobs"],
         returncode=0,
-        stdout="1001 user RUN l host\n1003 user PEND l -\n",
-        stderr="Job <1004> is not found\n",
+        stdout="1001 RUN\n1003 PEND\n9999 RUN\n",
+        stderr="",
     )
-    monkeypatch.setattr("b2_run_sim.runner.run", lambda *a, **kw: fake_bjobs)
+
+    def _fake_run(cmd, *a, **kw):
+        seen_cmd.append(list(cmd))
+        return fake_bjobs
+
+    monkeypatch.setattr("b2_run_sim.runner.run", _fake_run)
     refresh_run(run_dir, query_lsf_queue=True)
+    assert seen_cmd and "-u" in seen_cmd[0] and "all" not in seen_cmd[0]
+    assert "-o" in seen_cmd[0] and "jobid stat" in seen_cmd[0]
     assert Trial.load(t0_dir).jobs[0].state == "running"
     assert Trial.load(t1_dir).jobs[0].state == "submitted"
     assert Trial.load(t1_dir).jobs[1].state == "failed"
@@ -256,6 +265,9 @@ def test_wrapper_script_quoting_and_env_vars(tmp_path: Path):
     assert "STARTED_FILE=" in text
 
 
+@pytest.mark.skipif(
+    os.name == "nt", reason="POSIX bash local runner test"
+)
 def test_local_end_to_end_failure_retry_and_max_retries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

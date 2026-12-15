@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import getpass
 import re
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
-from subprocess import run
+from subprocess import TimeoutExpired, run
 
 from .model import (
     Backend,
@@ -20,6 +21,7 @@ from .model import (
 )
 
 BSUB_JOB_RE = re.compile(r"Job <(\d+)> is submitted")
+LSF_TIMEOUT_SEC = 30
 
 
 @dataclass(frozen=True)
@@ -112,7 +114,13 @@ def submit_job(
     command = shlex.join(parts)
     if dry_run:
         return SubmitResult(job_id=None, command=command, dry_run=True)
-    proc = run(parts, capture_output=True, text=True, check=False)
+    proc = run(
+        parts,
+        capture_output=True,
+        text=True,
+        timeout=LSF_TIMEOUT_SEC,
+        check=False,
+    )
     stdout, stderr = proc.stdout or "", proc.stderr or ""
     match = BSUB_JOB_RE.search(stdout) or BSUB_JOB_RE.search(stderr)
     if proc.returncode != 0 or match is None:
@@ -130,25 +138,38 @@ def submit_job(
 
 
 def query_lsf(job_ids: list[str]) -> dict[str, str] | None:
-    """Query LSF status for numeric job IDs; returns None if unavailable."""
-    ids = [jid for jid in job_ids if jid.isdigit()]
-    if not ids:
+    """Query LSF status for the current user's numeric job IDs only.
+
+    Uses ``-u <current_user>`` and ``-o "jobid stat"`` so LSF never queries
+    other users' jobs and never emits usernames or hostnames.
+    """
+    id_set = {jid for jid in job_ids if jid.isdigit()}
+    if not id_set:
         return {}
     try:
         proc = run(
-            ["bjobs", "-noheader", *ids],
+            [
+                "bjobs",
+                "-a",
+                "-o",
+                "jobid stat",
+                "-noheader",
+                "-u",
+                getpass.getuser(),
+            ],
             capture_output=True,
             text=True,
+            timeout=LSF_TIMEOUT_SEC,
             check=False,
         )
-    except OSError:
+    except (OSError, TimeoutExpired):
         return None
 
     states: dict[str, str] = {}
     for line in (proc.stdout or "").splitlines():
         parts = line.split()
-        if len(parts) >= 3 and parts[0].isdigit():
-            states[parts[0]] = parts[2]
+        if len(parts) >= 2 and parts[0].isdigit() and parts[0] in id_set:
+            states[parts[0]] = parts[1]
 
     stderr_lower = (proc.stderr or "").lower()
     if (
@@ -156,6 +177,7 @@ def query_lsf(job_ids: list[str]) -> dict[str, str] | None:
         and not states
         and "is not found" not in stderr_lower
         and "no unfinished job found" not in stderr_lower
+        and "no job found" not in stderr_lower
     ):
         return None
     return states
@@ -256,9 +278,11 @@ def refresh_run(
 
     for trial_dir, trial in zip(dirs, trials):
         tpaths = TrialPaths(trial_dir)
+        before = trial.model_dump()
         for job in trial.jobs:
             refresh_job(tpaths, job, lsf_states=lsf_states)
-        trial.save(trial_dir)
+        if trial.model_dump() != before:
+            trial.save(trial_dir)
 
     t_counts = StateCounts.from_states(
         (t.state for t in trials), total=campaign.num_trials

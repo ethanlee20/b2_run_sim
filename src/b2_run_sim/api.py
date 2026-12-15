@@ -23,6 +23,7 @@ from .model import (
     Trial,
     TrialPaths,
     atomic_write,
+    file_sha256,
     format_decay,
     format_error,
     tail_lines,
@@ -312,6 +313,25 @@ def submit(
     if run_paths.campaign.is_file():
         campaign = Campaign.from_run(run_paths.root)
 
+    template_path = (
+        run_paths.template
+        if run_paths.template.is_file()
+        else campaign.template_dec_path
+    )
+    if (
+        campaign.decay_template_hash is not None
+        and file_sha256(template_path) != campaign.decay_template_hash
+    ):
+        raise RuntimeError(
+            f"Decay template hash mismatch: {template_path}"
+        )
+    for label, spath, shash in (
+        ("sim_steer", campaign.sim_steer_path, campaign.sim_steer_hash),
+        ("recon_steer", campaign.recon_steer_path, campaign.recon_steer_hash),
+    ):
+        if shash is not None and file_sha256(spath) != shash:
+            raise RuntimeError(f"{label} hash mismatch since setup: {spath}")
+
     planned, skipped_max_retries = _actionable_jobs(
         run_paths,
         only_failed=only_failed,
@@ -325,7 +345,7 @@ def submit(
             f" max_jobs={campaign.max_jobs}"
         )
 
-    template = campaign.template_dec_path.read_text(encoding="utf-8")
+    template = None if dry_run else template_path.read_text(encoding="utf-8")
     results: list[dict] = []
     submitted = 0
 
@@ -337,6 +357,7 @@ def submit(
 
             if not dry_run:
                 if not tpaths.decay.is_file():
+                    assert template is not None
                     atomic_write(
                         tpaths.decay,
                         format_decay(template, trial.parameter_values),
@@ -465,8 +486,9 @@ def report(
                 ),
             }
             if log_tail_lines > 0:
-                if job.log_path:
-                    entry["log_tail"] = tail_lines(job.log_path, log_tail_lines)
+                log_file = tpaths.log(job.subtrial)
+                if log_file.is_file():
+                    entry["log_tail"] = tail_lines(log_file, log_tail_lines)
                 lsf_log = tpaths.lsf_log(job.subtrial)
                 if lsf_log.is_file():
                     entry["lsf_log_path"] = str(lsf_log)

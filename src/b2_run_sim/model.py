@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import file_digest
 from math import prod
@@ -37,15 +39,26 @@ def file_sha256(path: Path | str) -> str:
         return file_digest(f, "sha256").hexdigest()
 
 
-def atomic_write(path: Path | str, text: str) -> None:
-    path = Path(path)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+@contextmanager
+def atomic_target(path: Path | str) -> Iterator[Path]:
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{dst.name}.", suffix=".tmp", dir=dst.parent
+    )
+    os.close(fd)
+    tmp = Path(tmp_name)
     try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
+        yield tmp
+        os.replace(tmp, dst)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def atomic_write(path: Path | str, text: str) -> None:
+    with atomic_target(path) as tmp:
+        tmp.write_text(text, encoding="utf-8")
 
 
 def tail_lines(
@@ -368,60 +381,66 @@ class Campaign(BaseModel):
             if self.seed is None:
                 raise ValueError("random sampling requires a seed")
         elif self.sampling_type == "grid":
-            counts = self.parameter_grid_counts
-            if counts is None:
-                raise ValueError("grid sampling requires parameter_grid_counts")
-            if set(counts) != set(self.parameter_bounds):
-                raise ValueError(
-                    "parameter_grid_counts keys must match parameter_bounds"
-                )
-            for name, count in counts.items():
-                bounds = self.parameter_bounds[name]
-                if count == 1 and bounds.left != bounds.right:
-                    raise ValueError(
-                        f"grid parameter {name!r} has count 1 but"
-                        f" left ({bounds.left}) != right ({bounds.right})"
-                    )
-            if prod(counts.values()) != self.num_trials:
-                raise ValueError(
-                    "num_trials must equal product of parameter_grid_counts"
-                )
+            self._validate_grid()
         else:
-            if self.ccd is None:
-                object.__setattr__(self, "ccd", CCDConfig())
-            cfg = self.ccd
-            assert cfg is not None
-            active_dim = sum(
-                1 for b in self.parameter_bounds.values() if b.left < b.right
-            )
-            if active_dim < 2:
-                raise ValueError(
-                    "ccd sampling requires at least 2 varying parameters"
-                )
-            if cfg.half_fraction and active_dim < 5:
-                raise ValueError(
-                    "ccd half_fraction requires at least 5 varying parameters"
-                )
-            max_w = max(cfg.corner_weight, cfg.face_weight, cfg.center_weight)
-            if self.seed is None and max_w > 1:
-                raise ValueError(
-                    "weighted ccd sampling requires a seed for distinct"
-                    " per-trial RNG seeds"
-                )
-            n_corners = (
-                2 ** (active_dim - 1) if cfg.half_fraction else 2**active_dim
-            )
-            expected_trials = (
-                cfg.corner_weight * n_corners
-                + cfg.face_weight * (2 * active_dim)
-                + cfg.center_weight
-            )
-            if self.num_trials != expected_trials:
-                raise ValueError(
-                    f"num_trials ({self.num_trials}) must equal"
-                    f" CCD trial count ({expected_trials})"
-                )
+            self._validate_ccd()
         return self
+
+    def _validate_grid(self) -> None:
+        counts = self.parameter_grid_counts
+        if counts is None:
+            raise ValueError("grid sampling requires parameter_grid_counts")
+        if set(counts) != set(self.parameter_bounds):
+            raise ValueError(
+                "parameter_grid_counts keys must match parameter_bounds"
+            )
+        for name, count in counts.items():
+            bounds = self.parameter_bounds[name]
+            if count == 1 and bounds.left != bounds.right:
+                raise ValueError(
+                    f"grid parameter {name!r} has count 1 but"
+                    f" left ({bounds.left}) != right ({bounds.right})"
+                )
+        if prod(counts.values()) != self.num_trials:
+            raise ValueError(
+                "num_trials must equal product of parameter_grid_counts"
+            )
+
+    def _validate_ccd(self) -> None:
+        if self.ccd is None:
+            object.__setattr__(self, "ccd", CCDConfig())
+        cfg = self.ccd
+        assert cfg is not None
+        active_dim = sum(
+            1 for b in self.parameter_bounds.values() if b.left < b.right
+        )
+        if active_dim < 2:
+            raise ValueError(
+                "ccd sampling requires at least 2 varying parameters"
+            )
+        if cfg.half_fraction and active_dim < 5:
+            raise ValueError(
+                "ccd half_fraction requires at least 5 varying parameters"
+            )
+        max_w = max(cfg.corner_weight, cfg.face_weight, cfg.center_weight)
+        if self.seed is None and max_w > 1:
+            raise ValueError(
+                "weighted ccd sampling requires a seed for distinct"
+                " per-trial RNG seeds"
+            )
+        n_corners = (
+            2 ** (active_dim - 1) if cfg.half_fraction else 2**active_dim
+        )
+        expected_trials = (
+            cfg.corner_weight * n_corners
+            + cfg.face_weight * (2 * active_dim)
+            + cfg.center_weight
+        )
+        if self.num_trials != expected_trials:
+            raise ValueError(
+                f"num_trials ({self.num_trials}) must equal"
+                f" CCD trial count ({expected_trials})"
+            )
 
     def resolve_path(self, value: str) -> Path:
         path = Path(value)

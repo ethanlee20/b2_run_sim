@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from collections import defaultdict
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -12,6 +13,7 @@ from .model import (
     RunPaths,
     Trial,
     TrialPaths,
+    atomic_target,
 )
 from .runner import refresh_run
 
@@ -78,21 +80,80 @@ def _select_columns(tree, patterns: list[str] | None) -> list[str] | None:
     return selected
 
 
-def _write_parquet_atomic(
-    table,
-    path: Path,
-    pq,
-    *,
-    compression: str | None,
-) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    try:
-        pq.write_table(table, tmp, compression=compression)
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+def _check_overwrite(path: Path, *, overwrite: bool) -> None:
+    if path.exists() and not overwrite:
+        raise FileExistsError(
+            f"Parquet file already exists: {path}."
+            " Pass overwrite=True / --overwrite to replace."
+        )
+
+
+class _MergedParquetPool:
+    """Manages atomic ParquetWriter instances for --merge exports."""
+
+    def __init__(
+        self,
+        dest: Path,
+        pq,
+        *,
+        compression: str | None,
+        overwrite: bool,
+    ) -> None:
+        self._dest = dest
+        self._pq = pq
+        self._compression = compression
+        self._overwrite = overwrite
+        self._writers: dict[str, tuple[Any, Path, Path]] = {}
+
+    def check_target(self, tree_name: str) -> None:
+        if tree_name not in self._writers:
+            _check_overwrite(
+                self._dest / f"{tree_name}.parquet", overwrite=self._overwrite
+            )
+
+    def write(self, tree_name: str, table, *, trial_num: int, subtrial: int) -> None:
+        if tree_name not in self._writers:
+            out_file = self._dest / f"{tree_name}.parquet"
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{out_file.name}.", suffix=".tmp", dir=out_file.parent
+            )
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                writer = self._pq.ParquetWriter(
+                    tmp_path, table.schema, compression=self._compression
+                )
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            self._writers[tree_name] = (writer, tmp_path, out_file)
+        else:
+            writer, _, _ = self._writers[tree_name]
+            if not table.schema.equals(writer.schema):
+                raise ValueError(
+                    f"Schema mismatch while merging tree {tree_name!r}"
+                    f" at trial {trial_num} subtrial {subtrial}"
+                )
+        writer.write_table(table)
+
+    def commit(self) -> list[str]:
+        committed: list[str] = []
+        for tree_name in sorted(self._writers):
+            writer, tmp_path, out_file = self._writers[tree_name]
+            writer.close()
+            os.replace(tmp_path, out_file)
+            committed.append(str(out_file))
+        self._writers.clear()
+        return committed
+
+    def abort(self) -> None:
+        for writer, tmp_path, _ in self._writers.values():
+            try:
+                writer.close()
+            finally:
+                tmp_path.unlink(missing_ok=True)
+        self._writers.clear()
 
 
 def _tree_to_table(
@@ -156,6 +217,18 @@ def _tree_to_table(
     return table
 
 
+def _safe_tree_name(name: str) -> str:
+    if (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or Path(name).name != name
+    ):
+        raise ValueError(f"Unsafe TTree name: {name!r}")
+    return name
+
+
 def _select_trees(root_file, requested: list[str] | None) -> list[str]:
     available = {
         name: cls
@@ -169,8 +242,10 @@ def _select_trees(root_file, requested: list[str] | None) -> list[str]:
                 f"TTree(s) not found in {root_file.file_path}: {missing}"
                 f" (available: {sorted(available)})"
             )
-        return list(dict.fromkeys(requested))
-    return sorted(name for name in available if name not in SKIP_TREES)
+        selected = list(dict.fromkeys(requested))
+    else:
+        selected = sorted(name for name in available if name not in SKIP_TREES)
+    return [_safe_tree_name(name) for name in selected]
 
 
 def export_run(
@@ -210,7 +285,9 @@ def export_run(
     dest = Path(out_dir) if out_dir is not None else run_paths.root / "parquet"
     rows_by_tree: dict[str, int] = defaultdict(int)
     files: list[str] = []
-    writers: dict[str, tuple[Any, Path, Path]] = {}
+    pool = _MergedParquetPool(
+        dest, pq, compression=pq_compression, overwrite=overwrite
+    )
 
     try:
         for trial_dir in run_paths.trial_dirs():
@@ -233,17 +310,7 @@ def export_run(
                         raise ValueError(f"No data TTrees found in {recon}")
                     for tree_name in selected:
                         if merge:
-                            out_file = dest / f"{tree_name}.parquet"
-                            if (
-                                tree_name not in writers
-                                and out_file.exists()
-                                and not overwrite
-                            ):
-                                raise FileExistsError(
-                                    f"Parquet file already exists: {out_file}."
-                                    " Pass overwrite=True / --overwrite to"
-                                    " replace."
-                                )
+                            pool.check_target(tree_name)
                         else:
                             out_file = (
                                 dest
@@ -251,12 +318,7 @@ def export_run(
                                 / f"trial_{trial.trial_num}"
                                 / f"subtrial_{job.subtrial}.parquet"
                             )
-                            if out_file.exists() and not overwrite:
-                                raise FileExistsError(
-                                    f"Parquet file already exists: {out_file}."
-                                    " Pass overwrite=True / --overwrite to"
-                                    " replace."
-                                )
+                            _check_overwrite(out_file, overwrite=overwrite)
                         table = _tree_to_table(
                             root_file[tree_name],
                             trial=trial,
@@ -268,54 +330,23 @@ def export_run(
                             pa=pa,
                         )
                         if merge:
-                            if tree_name not in writers:
-                                out_file.parent.mkdir(
-                                    parents=True, exist_ok=True
-                                )
-                                tmp_path = out_file.with_name(
-                                    f".{out_file.name}.tmp.{os.getpid()}"
-                                )
-                                writer = pq.ParquetWriter(
-                                    tmp_path,
-                                    table.schema,
-                                    compression=pq_compression,
-                                )
-                                writers[tree_name] = (
-                                    writer,
-                                    tmp_path,
-                                    out_file,
-                                )
-                            else:
-                                writer, _, _ = writers[tree_name]
-                                if not table.schema.equals(writer.schema):
-                                    raise ValueError(
-                                        f"Schema mismatch while merging tree"
-                                        f" {tree_name!r} at trial"
-                                        f" {trial.trial_num} subtrial"
-                                        f" {job.subtrial}"
-                                    )
-                            writer.write_table(table)
-                        else:
-                            _write_parquet_atomic(
+                            pool.write(
+                                tree_name,
                                 table,
-                                out_file,
-                                pq,
-                                compression=pq_compression,
+                                trial_num=trial.trial_num,
+                                subtrial=job.subtrial,
                             )
+                        else:
+                            with atomic_target(out_file) as tmp:
+                                pq.write_table(
+                                    table, tmp, compression=pq_compression
+                                )
                             files.append(str(out_file))
                         rows_by_tree[tree_name] += table.num_rows
-
-        for tree_name in sorted(writers):
-            writer, tmp_path, out_file = writers[tree_name]
-            writer.close()
-            os.replace(tmp_path, out_file)
-            files.append(str(out_file))
+        if merge:
+            files.extend(pool.commit())
     except BaseException:
-        for writer, tmp_path, _ in writers.values():
-            try:
-                writer.close()
-            finally:
-                tmp_path.unlink(missing_ok=True)
+        pool.abort()
         raise
 
     if not files:
