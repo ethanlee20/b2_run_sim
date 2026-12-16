@@ -1,6 +1,8 @@
 """Deterministic Belle II campaign executor for humans and LLM agents."""
 
 from .api import (
+    derive_job_seed,
+    derive_param_seed,
     export,
     plan,
     poll,
@@ -41,6 +43,8 @@ __all__ = [
     "StateCounts",
     "Trial",
     "TrialPaths",
+    "derive_job_seed",
+    "derive_param_seed",
     "validate",
     "plan",
     "setup",

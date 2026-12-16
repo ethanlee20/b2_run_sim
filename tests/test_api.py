@@ -16,6 +16,8 @@ from b2_run_sim import (
     Interval,
     Trial,
     TrialPaths,
+    derive_job_seed,
+    derive_param_seed,
     export,
     plan,
     poll,
@@ -259,8 +261,10 @@ def test_wrapper_script_quoting_and_env_vars(tmp_path: Path):
         TrialPaths(run_dir / "0"), campaign, trial, trial.jobs[0]
     )
     text = wrapper.read_text(encoding="utf-8")
+    expected_seed = derive_job_seed(7, "train", 0, 0)
+    assert trial.jobs[0].seed == expected_seed
+    assert f"B2_RUN_SIM_SEED={expected_seed}" in text
     assert f"'{sim}'" in text
-    assert "B2_RUN_SIM_SEED=7" in text
     assert 'rm -f "$SIM_OUT"' in text
     assert "STARTED_FILE=" in text
 
@@ -271,12 +275,13 @@ def test_wrapper_script_quoting_and_env_vars(tmp_path: Path):
 def test_local_end_to_end_failure_retry_and_max_retries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    fail_seed = derive_job_seed(7, "train", 0, 1)
     bin_dir = tmp_path / "bin"
     install_fake_basf2(
         bin_dir,
-        """
-if [ "$B2_RUN_SIM_SEED" = "8" ]; then
-  echo "simulated crash for seed 8" >&2
+        f"""
+if [ "$B2_RUN_SIM_SEED" = "{fail_seed}" ]; then
+  echo "simulated crash for seed {fail_seed}" >&2
   exit 3
 fi
 if [ "$#" -eq 4 ]; then
@@ -314,7 +319,7 @@ fi
     rep = report(run_dir, log_tail_lines=10, query_lsf=False)
     assert len(rep["failed_jobs"]) == 1
     assert any(
-        "simulated crash for seed 8" in line
+        f"simulated crash for seed {fail_seed}" in line
         for line in rep["failed_jobs"][0]["log_tail"]
     )
 
@@ -876,3 +881,153 @@ def test_unweighted_ccd_allows_no_seed(tmp_path: Path):
     assert validate(campaign)["ok"]
     run_dir = Path(setup(campaign)["run_dir"])
     assert len(list(run_dir.glob("[0-9]*"))) == 9
+
+
+def test_hashed_seeds_disjoint_across_adjacent_and_named_splits(
+    tmp_path: Path,
+):
+    # 1. Consecutive split seeds (820001..820007) across 7 splits x 12 jobs
+    all_seeds: list[int] = []
+    all_params: list[tuple[float, float]] = []
+    for idx in range(7):
+        split_name = f"test_{idx + 1:02d}"
+        cfg = write_campaign(
+            tmp_path / split_name,
+            {
+                "split": split_name,
+                "seed": 820001 + idx,
+                "num_trials": 3,
+                "num_subtrials_per_trial": 4,
+                "total_num_events": 12,
+                "max_jobs": 50,
+            },
+        )
+        res = setup(cfg)
+        assert res["ok"], res
+        run_dir = Path(res["run_dir"])
+        for t in range(3):
+            tr = Trial.load(run_dir / str(t))
+            all_params.append((tr.parameter_values["a"], tr.parameter_values["b"]))
+            all_seeds.extend(j.seed for j in tr.jobs if j.seed is not None)
+
+    assert len(all_seeds) == 84
+    assert len(set(all_seeds)) == 84
+    assert all(1 <= s <= (1 << 31) - 1 for s in all_seeds)
+    assert len(set(all_params)) == 21
+
+    # 2. Consecutive seeds with the SAME split name never overlap
+    same_split_seeds = []
+    for seed_val in (100, 101):
+        cfg = write_campaign(
+            tmp_path / f"same_{seed_val}",
+            {
+                "split": "train",
+                "seed": seed_val,
+                "num_trials": 5,
+                "num_subtrials_per_trial": 4,
+                "total_num_events": 20,
+                "max_jobs": 50,
+            },
+        )
+        res = setup(cfg)
+        assert res["ok"], res
+        run_dir = Path(res["run_dir"])
+        seeds_i = {
+            j.seed
+            for t in range(5)
+            for j in Trial.load(run_dir / str(t)).jobs
+        }
+        same_split_seeds.append(seeds_i)
+    assert same_split_seeds[0].isdisjoint(same_split_seeds[1])
+
+    # 3. Identical seed with DIFFERENT split names yields independent draws
+    split_seeds = {}
+    split_params = {}
+    for split_name in ("train", "val", "test"):
+        cfg = write_campaign(
+            tmp_path / f"shared_{split_name}",
+            {
+                "split": split_name,
+                "seed": 42,
+                "num_trials": 3,
+                "num_subtrials_per_trial": 2,
+                "total_num_events": 6,
+            },
+        )
+        res = setup(cfg)
+        assert res["ok"], res
+        run_dir = Path(res["run_dir"])
+        split_seeds[split_name] = {
+            j.seed
+            for t in range(3)
+            for j in Trial.load(run_dir / str(t)).jobs
+        }
+        split_params[split_name] = [
+            Trial.load(run_dir / str(t)).parameter_values for t in range(3)
+        ]
+    assert split_seeds["train"].isdisjoint(split_seeds["val"])
+    assert split_seeds["train"].isdisjoint(split_seeds["test"])
+    assert split_seeds["val"].isdisjoint(split_seeds["test"])
+    assert split_params["train"] != split_params["val"]
+    assert split_params["train"] != split_params["test"]
+    assert derive_param_seed(42, "train") != derive_param_seed(42, "val")
+
+
+def test_job_seed_independent_of_num_subtrials_and_collision_safe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Changing num_subtrials_per_trial preserves (trial_num, subtrial) seeds
+    c2 = write_campaign(
+        tmp_path / "n2",
+        {
+            "split": "train",
+            "seed": 99,
+            "num_trials": 2,
+            "num_subtrials_per_trial": 2,
+            "total_num_events": 8,
+        },
+    )
+    c4 = write_campaign(
+        tmp_path / "n4",
+        {
+            "split": "train",
+            "seed": 99,
+            "num_trials": 2,
+            "num_subtrials_per_trial": 4,
+            "total_num_events": 8,
+        },
+    )
+    r2 = Path(setup(c2)["run_dir"])
+    r4 = Path(setup(c4)["run_dir"])
+    assert Trial.load(r2 / "1").jobs[0].seed == Trial.load(r4 / "1").jobs[0].seed
+
+    # Collision safeguard rehashes via collision_nonce if a duplicate occurs
+    orig = derive_job_seed
+
+    def colliding(seed, split, trial_num, subtrial, *, collision_nonce=0):
+        if collision_nonce == 0:
+            return 12345
+        return orig(
+            seed, split, trial_num, subtrial, collision_nonce=collision_nonce
+        )
+
+    monkeypatch.setattr("b2_run_sim.api.derive_job_seed", colliding)
+    cc = write_campaign(
+        tmp_path / "coll",
+        {
+            "split": "train",
+            "seed": 99,
+            "num_trials": 2,
+            "num_subtrials_per_trial": 2,
+            "total_num_events": 4,
+        },
+    )
+    rc = Path(setup(cc)["run_dir"])
+    seeds = [
+        j.seed
+        for t in range(2)
+        for j in Trial.load(rc / str(t)).jobs
+    ]
+    assert len(set(seeds)) == 4
+    assert seeds[0] == 12345
+    assert seeds[1] == orig(99, "train", 0, 1, collision_nonce=1)

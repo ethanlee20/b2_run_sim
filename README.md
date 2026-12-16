@@ -86,7 +86,7 @@ basf2 <sim_steer> <decay_file> <sim_output> <num_events>
 basf2 <recon_steer> <sim_output> <recon_output>
 ```
 
-When `seed` is set, wrappers export `B2_RUN_SIM_SEED` (`seed + trial * num_subtrials_per_trial + subtrial`). See [`examples/btokstll/steer_sim.py`](examples/btokstll/steer_sim.py).
+When `seed` is set, wrappers export `B2_RUN_SIM_SEED`, a positive 31-bit integer in `[1, 2^31 - 1]` deterministically derived via SHA-256 of `(seed, split, trial, subtrial)` (so consecutive split seeds or identical seeds across different splits never collide). Random parameter sampling likewise hashes `(seed, split)`. See [`examples/btokstll/steer_sim.py`](examples/btokstll/steer_sim.py).
 
 ## Outputs & Job States
 

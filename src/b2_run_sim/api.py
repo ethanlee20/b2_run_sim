@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import itertools
 import math
@@ -29,6 +30,37 @@ from .model import (
     tail_lines,
 )
 from .runner import refresh_run, submit_job, write_wrapper
+
+_MAX_JOB_SEED = (1 << 31) - 1
+
+
+def derive_param_seed(seed: int, split: str) -> int:
+    """Deterministically derive a 128-bit RNG seed for parameter sampling."""
+    payload = f"b2_run_sim:params:v1\0{seed}\0{split}".encode("utf-8")
+    digest = hashlib.sha256(payload).digest()
+    return int.from_bytes(digest[:16], "big")
+
+
+def derive_job_seed(
+    seed: int,
+    split: str,
+    trial_num: int,
+    subtrial: int,
+    *,
+    collision_nonce: int = 0,
+) -> int:
+    """Deterministically derive a positive 31-bit per-job RNG seed.
+
+    Hashes ``(seed, split, trial_num, subtrial)`` with SHA-256 so adjacent
+    split seeds (e.g. ``820001..820007``) or identical seeds across different
+    splits never produce overlapping ``B2_RUN_SIM_SEED`` streams.
+    """
+    suffix = "" if collision_nonce == 0 else f"\0{collision_nonce}"
+    payload = (
+        f"b2_run_sim:job:v1\0{seed}\0{split}\0{trial_num}\0{subtrial}{suffix}"
+    ).encode("utf-8")
+    digest = hashlib.sha256(payload).digest()
+    return 1 + (int.from_bytes(digest[:8], "big") % _MAX_JOB_SEED)
 
 
 def _sample_ccd(campaign: Campaign) -> list[dict[str, float]]:
@@ -77,7 +109,11 @@ def sample_parameters(campaign: Campaign) -> list[dict[str, float]]:
     if campaign.sampling_type == "ccd":
         return _sample_ccd(campaign)
 
-    rng = np.random.default_rng(campaign.seed)
+    if campaign.seed is None:
+        raise ValueError("random sampling requires a seed")
+    rng = np.random.default_rng(
+        derive_param_seed(campaign.seed, campaign.split)
+    )
     lows = [campaign.parameter_bounds[n].left for n in names]
     highs = [campaign.parameter_bounds[n].right for n in names]
     samples = rng.uniform(lows, highs, size=(campaign.num_trials, len(names)))
@@ -87,18 +123,28 @@ def sample_parameters(campaign: Campaign) -> list[dict[str, float]]:
 def _make_trials(campaign: Campaign) -> list[Trial]:
     trials: list[Trial] = []
     n_sub = campaign.num_subtrials_per_trial
+    seen_seeds: set[int] = set()
     for trial_num, params in enumerate(sample_parameters(campaign)):
-        jobs = [
-            JobRecord(
-                subtrial=i,
-                seed=(
-                    None
-                    if campaign.seed is None
-                    else campaign.seed + trial_num * n_sub + i
-                ),
-            )
-            for i in range(n_sub)
-        ]
+        jobs: list[JobRecord] = []
+        for i in range(n_sub):
+            if campaign.seed is None:
+                job_seed = None
+            else:
+                nonce = 0
+                job_seed = derive_job_seed(
+                    campaign.seed, campaign.split, trial_num, i
+                )
+                while job_seed in seen_seeds:
+                    nonce += 1
+                    job_seed = derive_job_seed(
+                        campaign.seed,
+                        campaign.split,
+                        trial_num,
+                        i,
+                        collision_nonce=nonce,
+                    )
+                seen_seeds.add(job_seed)
+            jobs.append(JobRecord(subtrial=i, seed=job_seed))
         trials.append(
             Trial(
                 trial_num=trial_num,
