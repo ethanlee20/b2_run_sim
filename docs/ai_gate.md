@@ -130,3 +130,51 @@ ssh -o BatchMode=yes kekcc-ai-jump id || true       # must fail cleanly (/bin/fa
 * **Inspect audit trail (on KEKCC):** `tail -n 30 ~/b2_ai_gate/audit.log`
 * **Update a steering script (on KEKCC):** edit your master copy in `~/b2_steering/`, then promote it with `b2-run-sim gate add-profile <name> --gate-dir ~/b2_ai_gate --sim ... --recon ... --overwrite`
 * **Re-verify after updates (on KEKCC):** `b2-run-sim gate doctor --gate-dir ~/b2_ai_gate`
+
+## Parameterized Profiles (Zero AI Code Uploads)
+
+Instead of reviewing a new steering script for every mode or cut tweak, attach an optional typed `params_schema.yaml` to a human-audited profile:
+
+```bash
+b2-run-sim gate add-profile btokstll \
+  --gate-dir ~/b2_ai_gate \
+  --sim ~/b2_steering/steer_sim_btokstll.py \
+  --recon ~/b2_steering/steer_recon_btokstll.py \
+  --params-schema ~/b2_steering/btokstll_params_schema.yaml \
+  --description "Universal parameterized B0 -> K*0 l+ l- profile"
+```
+
+* Supported parameter types: `bool`, `int`, `float` (with optional `min`/`max`, `nullable`), `enum` (`choices`), `str` (requires `pattern` and blocks path/shell/quote chars), `intervals` (`[[lo, hi], ...]`), and `str_list` (`choices` and/or `pattern`).
+* `info` and `show-profile` expose each profile's `params_schema` and SHA-256 so agents can self-configure without guessing.
+* Agents pass pure data under `sim_params` / `recon_params` in `campaign.yaml`. The gate validates every value strictly against the profile's schema (rejecting unknown keys or out-of-range values), freezes `steer_params.json` into the run directory, verifies it before submission, and exports `B2_RUN_SIM_PARAMS_JSON` to the steering scripts.
+* `submit` returns compact counts by default (pass `--verbose` to include the full per-job list).
+
+## Reviewing Rare Steering Updates (`diff-profile` / `update-profile`)
+
+When a steering script or schema genuinely needs a code change, review only the unified diff before applying:
+
+```bash
+# Preview unified diff + SHA-256 delta (dry-run, no files modified)
+b2-run-sim gate diff-profile btokstll --gate-dir ~/b2_ai_gate --sim new_sim.py --raw
+
+# Apply only the reviewed file(s) atomically as read-only (0444)
+b2-run-sim gate update-profile btokstll --gate-dir ~/b2_ai_gate --sim new_sim.py --apply --raw
+```
+
+## Local Retry-Safe Client (`GateClient` & `b2-run-sim remote`)
+
+```python
+from b2_run_sim import GateClient
+
+client = GateClient("kekcc-ai", transport="wsl")  # or transport="ssh"
+info = client.info()
+client.put_dec("demo", dec_text)
+client.put_campaign("demo", "train", "btokstll", campaign_dict)
+client.setup("demo", "train", exist_ok=True)
+client.submit("demo", "train")
+client.wait("demo", "train", poll_sec=30)
+client.export("demo", "train", merge=True)
+client.fetch("demo", "train/gen.parquet", "local/gen.parquet")
+```
+
+Or from the shell: `b2-run-sim remote info --host kekcc-ai --wsl`.

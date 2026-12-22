@@ -13,13 +13,20 @@ from .api import (
     submit,
     validate,
 )
+from .client import GateClient, GateError
 from .gate import (
     GateConfig,
     gate_add_profile,
     gate_dispatch,
     gate_init,
 )
-from .gate_admin import gate_doctor, gate_ssh_config
+from .gate_admin import (
+    gate_diff_profile,
+    gate_doctor,
+    gate_ssh_config,
+    gate_update_profile,
+)
+from .params import ParamSpec, ProfileParamsSchema
 from .model import (
     Campaign,
     CCDConfig,
@@ -35,9 +42,13 @@ from .model import (
 __all__ = [
     "Campaign",
     "CCDConfig",
+    "GateClient",
     "GateConfig",
+    "GateError",
     "Interval",
     "JobRecord",
+    "ParamSpec",
+    "ProfileParamsSchema",
     "RunPaths",
     "RunStatus",
     "StateCounts",
@@ -56,6 +67,8 @@ __all__ = [
     "resolve_run_dir",
     "gate_init",
     "gate_add_profile",
+    "gate_diff_profile",
+    "gate_update_profile",
     "gate_dispatch",
     "gate_doctor",
     "gate_ssh_config",

@@ -46,11 +46,12 @@ def write_wrapper(
     i = job.subtrial
     wrapper = paths.wrapper(i)
 
-    exports = (
-        []
-        if job.seed is None
-        else [f"export B2_RUN_SIM_SEED={q(str(job.seed))}"]
-    )
+    exports: list[str] = []
+    if job.seed is not None:
+        exports.append(f"export B2_RUN_SIM_SEED={q(str(job.seed))}")
+    if campaign.sim_params or campaign.recon_params:
+        params_file = RunPaths(paths.root.parent).steer_params
+        exports.append(f"export B2_RUN_SIM_PARAMS_JSON={q(str(params_file))}")
     keep_line = "true" if campaign.keep_sim else 'rm -f "$SIM_OUT"'
 
     lines = [

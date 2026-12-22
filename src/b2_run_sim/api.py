@@ -29,6 +29,7 @@ from .model import (
     format_error,
     tail_lines,
 )
+from .params import serialize_steer_params
 from .runner import refresh_run, submit_job, write_wrapper
 
 _MAX_JOB_SEED = (1 << 31) - 1
@@ -212,6 +213,7 @@ def plan(campaign_path: Path | str) -> dict:
             "decay_template_hash",
             "sim_steer_hash",
             "recon_steer_hash",
+            "params_schema_hash",
         }
     )
     return {
@@ -279,6 +281,13 @@ def setup(campaign_path: Path | str, *, exist_ok: bool = False) -> dict:
                 campaign.to_yaml_dict(absolute_paths=True), sort_keys=False
             ),
         )
+        if campaign.sim_params or campaign.recon_params:
+            atomic_write(
+                run_paths.steer_params,
+                serialize_steer_params(
+                    campaign.sim_params, campaign.recon_params
+                ),
+            )
         shutil.copy2(campaign.template_dec_path, run_paths.template)
         for trial, decay_text in zip(trials, decays):
             tpaths = run_paths.trial(trial.trial_num)
@@ -377,6 +386,19 @@ def submit(
     ):
         if shash is not None and file_sha256(spath) != shash:
             raise RuntimeError(f"{label} hash mismatch since setup: {spath}")
+    if campaign.sim_params or campaign.recon_params:
+        expected_params = serialize_steer_params(
+            campaign.sim_params, campaign.recon_params
+        )
+        if (
+            not run_paths.steer_params.is_file()
+            or run_paths.steer_params.read_text(encoding="utf-8")
+            != expected_params
+        ):
+            raise RuntimeError(
+                "steer_params.json missing or modified since setup:"
+                f" {run_paths.steer_params}"
+            )
 
     planned, skipped_max_retries = _actionable_jobs(
         run_paths,

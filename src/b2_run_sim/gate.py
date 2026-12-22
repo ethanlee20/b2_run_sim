@@ -38,6 +38,7 @@ from .model import (
     file_sha256,
     format_error,
 )
+from .params import ProfileParamsSchema
 from .runner import LSF_TIMEOUT_SEC, query_lsf, refresh_run
 
 DEFAULT_GATE_DIR = Path("~/b2_ai_gate")
@@ -64,6 +65,8 @@ ALLOWED_YAML_KEYS = frozenset(
         "parameter_bounds",
         "parameter_grid_counts",
         "ccd",
+        "sim_params",
+        "recon_params",
         "queue",
         "max_jobs",
         "max_retries",
@@ -189,13 +192,30 @@ def _profile_description(pdir: Path) -> str:
     return desc_p.read_text("utf-8").strip()
 
 
-def _profile_summary(gate_dir: Path, name: str) -> dict[str, str]:
+def _profile_schema(
+    pdir: Path,
+) -> tuple[Path | None, ProfileParamsSchema | None]:
+    schema_p = pdir / "params_schema.yaml"
+    if schema_p.is_symlink():
+        raise ValueError(f"Symlink forbidden: {schema_p}")
+    if not schema_p.is_file():
+        return None, None
+    checked = _safe(pdir, "params_schema.yaml")
+    return checked, ProfileParamsSchema.load(checked)
+
+
+def _profile_summary(gate_dir: Path, name: str) -> dict[str, Any]:
     sim, rec = _profile_files(gate_dir, name)
-    return {
+    schema_p, schema = _profile_schema(sim.parent)
+    out: dict[str, Any] = {
         "description": _profile_description(sim.parent),
         "sim_sha256": file_sha256(sim),
         "recon_sha256": file_sha256(rec),
+        "params_schema": None if schema is None else schema.to_public_dict(),
     }
+    if schema_p is not None:
+        out["params_schema_sha256"] = file_sha256(schema_p)
+    return out
 
 
 def _verify_campaign(
@@ -230,6 +250,38 @@ def _verify_campaign(
             raise RuntimeError(f"Approved steering file missing: {p}")
         if expected_hash is not None and file_sha256(checked) != expected_hash:
             raise RuntimeError(f"Steering file hash changed since setup: {p}")
+    if camp.sim_steer_path.parent != camp.recon_steer_path.parent:
+        raise RuntimeError(
+            "sim_steer and recon_steer must belong to the same profile"
+        )
+    schema_p, schema = _profile_schema(camp.sim_steer_path.parent)
+    if schema is None:
+        if (
+            camp.sim_params
+            or camp.recon_params
+            or camp.params_schema_hash is not None
+        ):
+            raise ValueError(
+                f"Profile {camp.sim_steer_path.parent.name!r} does not"
+                " declare params_schema.yaml"
+            )
+    else:
+        assert schema_p is not None
+        if (
+            camp.params_schema_hash is not None
+            and file_sha256(schema_p) != camp.params_schema_hash
+        ):
+            raise RuntimeError(
+                f"params_schema.yaml hash changed since setup: {schema_p}"
+            )
+        val_sim, val_rec = schema.validate_params(
+            camp.sim_params, camp.recon_params
+        )
+        if val_sim != camp.sim_params or val_rec != camp.recon_params:
+            raise ValueError(
+                "Campaign sim_params/recon_params do not match canonical"
+                " schema validation"
+            )
     return camp
 
 
@@ -478,6 +530,7 @@ def gate_add_profile(
     sim_steer: Path | str,
     recon_steer: Path | str,
     *,
+    params_schema: Path | str | None = None,
     description: str = "",
     overwrite: bool = False,
 ) -> dict[str, Any]:
@@ -486,9 +539,28 @@ def gate_add_profile(
     pdir = _safe(gd / "profiles", _name(name, "profile"))
     if pdir.exists() and not overwrite:
         raise FileExistsError(f"Profile {name!r} already exists")
+    schema_src: Path | None = None
+    if params_schema is not None:
+        schema_src = Path(params_schema).expanduser().resolve()
+        if not schema_src.is_file():
+            raise FileNotFoundError(f"params_schema not found: {schema_src}")
+        ProfileParamsSchema.load(schema_src)
     pdir.mkdir(parents=True, exist_ok=True)
     sim_dst, rec_dst = pdir / "steer_sim.py", pdir / "steer_recon.py"
-    for src, dst in ((sim_steer, sim_dst), (recon_steer, rec_dst)):
+    copies: list[tuple[Path | str, Path]] = [
+        (sim_steer, sim_dst),
+        (recon_steer, rec_dst),
+    ]
+    schema_dst = pdir / "params_schema.yaml"
+    if schema_src is not None:
+        copies.append((schema_src, schema_dst))
+    elif overwrite and schema_dst.exists():
+        try:
+            os.chmod(schema_dst, 0o600)
+        except OSError:
+            pass
+        schema_dst.unlink()
+    for src, dst in copies:
         sp = Path(src).expanduser().resolve()
         if not sp.is_file():
             raise FileNotFoundError(f"Steering file not found: {sp}")
@@ -501,12 +573,15 @@ def gate_add_profile(
             shutil.copy2(sp, dst)
     if description:
         atomic_write(pdir / "description.txt", description.strip() + "\n")
-    return {
+    res: dict[str, Any] = {
         "ok": True,
         "profile": name,
         "sim_sha256": file_sha256(sim_dst),
         "recon_sha256": file_sha256(rec_dst),
     }
+    if schema_src is not None:
+        res["params_schema_sha256"] = file_sha256(schema_dst)
+    return res
 
 
 # --- Restricted SSH command dispatcher --------------------------------------
@@ -577,15 +652,20 @@ def _verb_show_profile(ctx: _VerbCtx, args: list[str]) -> dict[str, Any]:
     _require_args("show-profile", args, 1)
     pname = _name(args[0], "profile")
     sim_p, rec_p = _profile_files(ctx.gd, pname)
-    return {
+    schema_p, schema = _profile_schema(sim_p.parent)
+    out: dict[str, Any] = {
         "ok": True,
         "profile": pname,
         "description": _profile_description(sim_p.parent),
         "sim_sha256": file_sha256(sim_p),
         "recon_sha256": file_sha256(rec_p),
+        "params_schema": None if schema is None else schema.to_public_dict(),
         "steer_sim": sim_p.read_text("utf-8"),
         "steer_recon": rec_p.read_text("utf-8"),
     }
+    if schema_p is not None:
+        out["params_schema_sha256"] = file_sha256(schema_p)
+    return out
 
 
 def _verb_put_dec(ctx: _VerbCtx, args: list[str]) -> dict[str, Any]:
@@ -651,6 +731,24 @@ def _verb_put_campaign(ctx: _VerbCtx, args: list[str]) -> dict[str, Any]:
         raise RuntimeError(
             "Active jobs remain in split; cancel before replacing campaign"
         )
+    schema_p, schema = _profile_schema(sim_p.parent)
+    raw_sim_params = parsed.get("sim_params")
+    raw_recon_params = parsed.get("recon_params")
+    if schema is None:
+        if raw_sim_params or raw_recon_params:
+            raise ValueError(
+                f"Profile {pname!r} does not accept sim_params/recon_params"
+            )
+        val_sim_params: dict[str, Any] = {}
+        val_recon_params: dict[str, Any] = {}
+        schema_hash: str | None = None
+    else:
+        assert schema_p is not None
+        val_sim_params, val_recon_params = schema.validate_params(
+            raw_sim_params, raw_recon_params
+        )
+        schema_hash = file_sha256(schema_p)
+
     req_jobs = parsed.get("max_jobs")
     req_retries = parsed.get("max_retries")
     pinned = {
@@ -661,6 +759,9 @@ def _verb_put_campaign(ctx: _VerbCtx, args: list[str]) -> dict[str, Any]:
         "recon_steer": str(rec_p),
         "template_dec": "dec.dec",
         "keep_sim": False,
+        "sim_params": val_sim_params,
+        "recon_params": val_recon_params,
+        "params_schema_hash": schema_hash,
         "queue": str(parsed.get("queue", ctx.cfg.allowed_queues[0])),
         "max_jobs": (
             ctx.cfg.max_jobs_per_split
@@ -700,9 +801,10 @@ def _verb_submit(ctx: _VerbCtx, args: list[str]) -> dict[str, Any]:
     if len(args) < 2:
         raise ValueError("Unknown verb or arguments: 'submit'")
     camp, split, flags = _name(args[0]), _name(args[1]), set(args[2:])
-    if not flags <= {"--dry-run", "--failed"}:
+    if not flags <= {"--dry-run", "--failed", "--verbose"}:
         raise ValueError(f"Unknown flags: {sorted(flags)}")
     dry_run = "--dry-run" in flags
+    verbose_out = "--verbose" in flags
     cyaml = _safe(ctx.wd, camp, f"campaign_{split}.yaml")
     _verify_campaign(ctx.cfg, cyaml, camp, split)
     frozen = _safe(ctx.wd, camp, "data", split, "campaign.yaml")
@@ -729,7 +831,7 @@ def _verb_submit(ctx: _VerbCtx, args: list[str]) -> dict[str, Any]:
                 f"exceeds max_active_jobs_total "
                 f"({ctx.cfg.max_active_jobs_total})"
             )
-    return api.submit(
+    res = api.submit(
         cyaml,
         dry_run=dry_run,
         yes=not dry_run,
@@ -737,6 +839,9 @@ def _verb_submit(ctx: _VerbCtx, args: list[str]) -> dict[str, Any]:
         backend=ctx.backend,
         verbose=False,
     )
+    if not verbose_out:
+        res = {k: v for k, v in res.items() if k != "jobs"}
+    return res
 
 
 def _verb_status(ctx: _VerbCtx, args: list[str]) -> dict[str, Any]:

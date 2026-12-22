@@ -7,7 +7,8 @@ import typer
 import yaml
 from pydantic import ValidationError
 
-from . import api, gate, gate_admin
+from . import api, client, gate, gate_admin
+from .client import GateClient, GateError
 from .model import Backend, ParquetCompression, format_error
 
 try:
@@ -21,6 +22,8 @@ _CLI_ERRORS = (
     FileExistsError,
     FileNotFoundError,
     RuntimeError,
+    TimeoutError,
+    GateError,
     OSError,
     yaml.YAMLError,
 )
@@ -319,6 +322,15 @@ def gate_add_profile_cmd(
     recon: Annotated[
         Path, typer.Option("--recon", exists=True, dir_okay=False)
     ],
+    params_schema: Annotated[
+        Path | None,
+        typer.Option(
+            "--params-schema",
+            exists=True,
+            dir_okay=False,
+            help="Optional typed parameter schema YAML for this profile.",
+        ),
+    ] = None,
     gate_dir: Path = gate.DEFAULT_GATE_DIR,
     description: str = "",
     overwrite: bool = False,
@@ -330,9 +342,98 @@ def gate_add_profile_cmd(
         name,
         sim,
         recon,
+        params_schema=params_schema,
         description=description,
         overwrite=overwrite,
     )
+
+
+@gate_app.command("diff-profile")
+def gate_diff_profile_cmd(
+    name: str,
+    sim: Annotated[
+        Path | None, typer.Option("--sim", exists=True, dir_okay=False)
+    ] = None,
+    recon: Annotated[
+        Path | None, typer.Option("--recon", exists=True, dir_okay=False)
+    ] = None,
+    params_schema: Annotated[
+        Path | None,
+        typer.Option("--params-schema", exists=True, dir_okay=False),
+    ] = None,
+    description: str | None = None,
+    gate_dir: Path = gate.DEFAULT_GATE_DIR,
+    raw: Annotated[
+        bool,
+        typer.Option(
+            "--raw", help="Print human-readable unified diff instead of JSON."
+        ),
+    ] = False,
+) -> None:
+    """Show a unified diff between proposed files and an installed profile."""
+    try:
+        payload = gate_admin.gate_diff_profile(
+            gate_dir,
+            name,
+            sim=sim,
+            recon=recon,
+            params_schema=params_schema,
+            description=description,
+        )
+    except _CLI_ERRORS as exc:
+        _emit({"ok": False, "issues": format_error(exc)}, code=1)
+    if raw:
+        typer.echo(gate_admin.format_profile_diff_raw(payload), nl=False)
+        raise typer.Exit(code=0)
+    _emit(payload, code=0)
+
+
+@gate_app.command("update-profile")
+def gate_update_profile_cmd(
+    name: str,
+    sim: Annotated[
+        Path | None, typer.Option("--sim", exists=True, dir_okay=False)
+    ] = None,
+    recon: Annotated[
+        Path | None, typer.Option("--recon", exists=True, dir_okay=False)
+    ] = None,
+    params_schema: Annotated[
+        Path | None,
+        typer.Option("--params-schema", exists=True, dir_okay=False),
+    ] = None,
+    description: str | None = None,
+    gate_dir: Path = gate.DEFAULT_GATE_DIR,
+    apply: Annotated[
+        bool,
+        typer.Option(
+            "--apply",
+            help="Write changes (default is dry-run diff preview only).",
+        ),
+    ] = False,
+    raw: Annotated[
+        bool,
+        typer.Option(
+            "--raw", help="Print human-readable unified diff instead of JSON."
+        ),
+    ] = False,
+) -> None:
+    """Preview (dry-run) or apply partial updates to an installed profile."""
+    try:
+        payload = gate_admin.gate_update_profile(
+            gate_dir,
+            name,
+            sim=sim,
+            recon=recon,
+            params_schema=params_schema,
+            description=description,
+            apply=apply,
+        )
+    except _CLI_ERRORS as exc:
+        _emit({"ok": False, "issues": format_error(exc)}, code=1)
+    if raw:
+        typer.echo(gate_admin.format_profile_diff_raw(payload), nl=False)
+        raise typer.Exit(code=0)
+    _emit(payload, code=0)
 
 
 @gate_app.command("dispatch")
@@ -345,6 +446,136 @@ def gate_dispatch_cmd(
     if payload is not None:
         _emit(payload, code=code)
     raise typer.Exit(code=code)
+
+
+remote_app = typer.Typer(
+    add_completion=False,
+    pretty_exceptions_enable=False,
+    rich_markup_mode=None,
+    help="Retry-safe local client commands for a remote b2-run-sim SSH gate.",
+)
+app.add_typer(remote_app, name="remote")
+
+
+def _make_client(
+    host: str | None,
+    wsl: bool,
+    retries: int,
+    timeout: int,
+) -> GateClient:
+    transport: client.Transport | None = "wsl" if wsl else None
+    return GateClient(
+        host=host,
+        transport=transport,
+        retries=retries,
+        connect_timeout=timeout,
+    )
+
+
+HostOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--host",
+        help="SSH host alias (defaults to B2_RUN_SIM_GATE_HOST).",
+    ),
+]
+WslOpt = Annotated[
+    bool,
+    typer.Option("--wsl/--no-wsl", help="Invoke ssh via WSL (Windows)."),
+]
+RetriesOpt = Annotated[int, typer.Option("--retries", min=1)]
+TimeoutOpt = Annotated[int, typer.Option("--timeout", min=1)]
+
+
+@remote_app.command("info")
+def remote_info_cmd(
+    host: HostOpt = None,
+    wsl: WslOpt = False,
+    retries: RetriesOpt = 5,
+    timeout: TimeoutOpt = 15,
+) -> None:
+    """Query remote gate profiles, parameter schemas, limits, and campaigns."""
+    _run(lambda: _make_client(host, wsl, retries, timeout).info())
+
+
+@remote_app.command("show-profile")
+def remote_show_profile_cmd(
+    profile: str,
+    host: HostOpt = None,
+    wsl: WslOpt = False,
+    retries: RetriesOpt = 5,
+    timeout: TimeoutOpt = 15,
+) -> None:
+    """Fetch read-only steering files and schema for a remote profile."""
+    _run(
+        lambda: _make_client(host, wsl, retries, timeout).show_profile(profile)
+    )
+
+
+@remote_app.command("status")
+def remote_status_cmd(
+    campaign: str,
+    split: str,
+    bjobs: bool = True,
+    host: HostOpt = None,
+    wsl: WslOpt = False,
+    retries: RetriesOpt = 5,
+    timeout: TimeoutOpt = 15,
+) -> None:
+    """Query status of a remote campaign split."""
+    _run(
+        lambda: _make_client(host, wsl, retries, timeout).status(
+            campaign, split, query_lsf=bjobs
+        )
+    )
+
+
+@remote_app.command("submit")
+def remote_submit_cmd(
+    campaign: str,
+    split: str,
+    dry_run: bool = False,
+    failed: bool = False,
+    verbose: bool = False,
+    host: HostOpt = None,
+    wsl: WslOpt = False,
+    retries: RetriesOpt = 5,
+    timeout: TimeoutOpt = 15,
+) -> None:
+    """Submit a remote campaign split (compact output by default)."""
+    _run(
+        lambda: _make_client(host, wsl, retries, timeout).submit(
+            campaign,
+            split,
+            dry_run=dry_run,
+            only_failed=failed,
+            verbose=verbose,
+        )
+    )
+
+
+@remote_app.command("fetch")
+def remote_fetch_cmd(
+    campaign: str,
+    remote_rel: str,
+    dest: Path,
+    host: HostOpt = None,
+    wsl: WslOpt = False,
+    retries: RetriesOpt = 5,
+    timeout: TimeoutOpt = 15,
+) -> None:
+    """Download an exported Parquet or JSON atomically from the remote gate."""
+    def _do() -> dict:
+        out = _make_client(host, wsl, retries, timeout).fetch(
+            campaign, remote_rel, dest
+        )
+        return {
+            "ok": True,
+            "path": str(out),
+            "bytes": out.stat().st_size,
+        }
+
+    _run(_do)
 
 
 main = app

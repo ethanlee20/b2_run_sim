@@ -165,6 +165,10 @@ class RunPaths:
     def status(self) -> Path:
         return self.root / "status.json"
 
+    @property
+    def steer_params(self) -> Path:
+        return self.root / "steer_params.json"
+
     def trial(self, num: int) -> TrialPaths:
         return TrialPaths(self.root / str(num))
 
@@ -340,6 +344,9 @@ class Campaign(BaseModel):
     decay_template_hash: str | None = None
     sim_steer_hash: str | None = None
     recon_steer_hash: str | None = None
+    params_schema_hash: str | None = None
+    sim_params: dict[str, Any] = Field(default_factory=dict)
+    recon_params: dict[str, Any] = Field(default_factory=dict)
     source_path: str | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
@@ -517,9 +524,12 @@ class Campaign(BaseModel):
                 "parameter_bounds",
                 "parameter_grid_counts",
                 "ccd",
+                "sim_params",
+                "recon_params",
                 "decay_template_hash",
                 "sim_steer_hash",
                 "recon_steer_hash",
+                "params_schema_hash",
             }
         )
 
