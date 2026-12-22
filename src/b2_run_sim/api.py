@@ -174,6 +174,7 @@ def _next_job_seed(
 
 
 def _make_trials(campaign: Campaign) -> list[Trial]:
+    """Build Trial records with sampled parameters and unique job seeds."""
     trials: list[Trial] = []
     num_subtrials = campaign.num_subtrials_per_trial
     seen_seeds: set[int] = set()
@@ -198,6 +199,7 @@ def _make_trials(campaign: Campaign) -> list[Trial]:
 
 
 def _write_parameters_csv(path: Path, trials: list[Trial]) -> None:
+    """Write a CSV table of trial numbers, event counts, and parameters."""
     if not trials:
         atomic_write(path, "")
         return
@@ -219,6 +221,7 @@ def _write_parameters_csv(path: Path, trials: list[Trial]) -> None:
 def _load_and_check(
     campaign_path: Path | str,
 ) -> tuple[Campaign | None, list[str]]:
+    """Load a campaign YAML and check input files, returning errors as text."""
     try:
         campaign = Campaign.load(campaign_path)
     except (ValidationError, ValueError, yaml.YAMLError, OSError) as exc:
@@ -227,6 +230,7 @@ def _load_and_check(
 
 
 def plan(campaign_path: Path | str) -> dict:
+    """Validate a campaign YAML and preview its resolved execution plan."""
     campaign, issues = _load_and_check(campaign_path)
     if campaign is None:
         return {"ok": False, "issues": issues}
@@ -335,6 +339,7 @@ def _actionable_jobs(
     only_failed: bool,
     max_retries: int | None,
 ) -> tuple[list[tuple[TrialPaths, Trial, JobRecord]], int]:
+    """Collect submittable jobs and count failed jobs at max_retries."""
     planned: list[tuple[TrialPaths, Trial, JobRecord]] = []
     skipped = 0
     allowed = ("failed",) if only_failed else ("ready", "failed")
@@ -615,6 +620,7 @@ def export(
     overwrite: bool = False,
     query_lsf: bool = True,
 ) -> dict:
+    """Export recon ROOT trees to Parquet files with trial metadata."""
     from .export import export_run
 
     return export_run(
