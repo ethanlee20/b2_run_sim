@@ -701,21 +701,21 @@ def test_gate_ssh_config_json_raw_and_validation(tmp_path: Path):
 
     # With jump host + auto-detected dispatch.sh from gate_dir
     out = gate_ssh_config(
-        user="elee20",
-        host="login.cc.kek.jp",
-        jump_host="sshcc1.kek.jp",
-        alias="kekcc-ai",
-        key_path="~/.ssh/id_kekcc_ai",
+        user="alice",
+        host="compute.example.edu",
+        jump_host="jump.example.edu",
+        alias="cluster-ai",
+        key_path="~/.ssh/id_cluster_ai",
         gate_dir=gd,
     )
-    assert out["ok"] and out["jump_alias"] == "kekcc-ai-jump"
-    assert "ProxyJump kekcc-ai-jump" in out["ssh_config"]
+    assert out["ok"] and out["jump_alias"] == "cluster-ai-jump"
+    assert "ProxyJump cluster-ai-jump" in out["ssh_config"]
     assert "IdentityAgent ~/.ssh/b2_ai_agent.sock" in out["ssh_config"]
     assert "ConnectTimeout 10" in out["ssh_config"]
     assert "GSSAPIAuthentication no" in out["ssh_config"]
     assert (
         out["jump_authorized_keys_prefix"]
-        == 'restrict,port-forwarding,permitopen="login.cc.kek.jp:22",'
+        == 'restrict,port-forwarding,permitopen="compute.example.edu:22",'
         'command="/bin/false"'
     )
     assert str((gd / "dispatch.sh").resolve()) in out[
@@ -751,11 +751,11 @@ def test_gate_ssh_config_json_raw_and_validation(tmp_path: Path):
             "gate",
             "ssh-config",
             "--user",
-            "elee20",
+            "alice",
             "--host",
-            "login.cc.kek.jp",
+            "compute.example.edu",
             "--jump-host",
-            "sshcc1.kek.jp",
+            "jump.example.edu",
             "--gate-dir",
             str(gd),
         ],
@@ -768,11 +768,11 @@ def test_gate_ssh_config_json_raw_and_validation(tmp_path: Path):
             "gate",
             "ssh-config",
             "--user",
-            "elee20",
+            "alice",
             "--host",
-            "login.cc.kek.jp",
+            "compute.example.edu",
             "--jump-host",
-            "sshcc1.kek.jp",
+            "jump.example.edu",
             "--gate-dir",
             str(gd),
             "--raw",
@@ -781,7 +781,7 @@ def test_gate_ssh_config_json_raw_and_validation(tmp_path: Path):
     assert r_raw.exit_code == 0
     assert "# 1. Create dedicated SSH key" in r_raw.output
     assert "Host b2-ai-jump" in r_raw.output
-    assert "permitopen=\"login.cc.kek.jp:22\"" in r_raw.output
+    assert "permitopen=\"compute.example.edu:22\"" in r_raw.output
 
 
 def test_security_hardening_s1_to_s7(

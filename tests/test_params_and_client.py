@@ -373,7 +373,7 @@ def test_gate_client_retries_errors_and_end_to_end_mock(tmp_path: Path):
         return rc, out_buf.getvalue(), b""
 
     cli = GateClient(
-        "kekcc-ai",
+        "b2-ai",
         transport="wsl",
         retries=4,
         retry_backoff=1.5,
