@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import ExitStack
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,17 @@ from .runner import refresh_run_status
 SKIP_TREES = frozenset({"persistent"})
 
 
-def _require_parquet_deps():
+@dataclass(frozen=True)
+class _ParquetDeps:
+    ak: Any
+    np: Any
+    pa: Any
+    pq: Any
+    uproot: Any
+
+
+def _require_parquet_deps() -> _ParquetDeps:
+    """Import optional Parquet/ROOT export libraries or raise a clear error."""
     try:
         import awkward as ak
         import numpy as np
@@ -30,10 +41,11 @@ def _require_parquet_deps():
             "Parquet export requires optional dependencies:"
             " pip install 'b2_run_sim[parquet]'"
         ) from exc
-    return ak, np, pa, pq, uproot
+    return _ParquetDeps(ak=ak, np=np, pa=pa, pq=pq, uproot=uproot)
 
 
 def _parse_columns(columns: list[str] | None) -> list[str] | None:
+    """Normalize repeatable/comma-separated column glob filters."""
     if columns is None:
         return None
     parsed: list[str] = []
@@ -52,6 +64,7 @@ def _parse_columns(columns: list[str] | None) -> list[str] | None:
 
 
 def _select_columns(tree, patterns: list[str] | None) -> list[str] | None:
+    """Resolve branch name globs against ``tree``, failing on unmatched names."""
     if patterns is None:
         return None
     available = list(tree.keys())
@@ -79,6 +92,7 @@ def _select_columns(tree, patterns: list[str] | None) -> list[str] | None:
 
 
 def _check_overwrite(path: Path, *, overwrite: bool) -> None:
+    """Raise FileExistsError if ``path`` exists and ``overwrite`` is False."""
     if path.exists() and not overwrite:
         raise FileExistsError(
             f"Parquet file already exists: {path}."
@@ -86,8 +100,8 @@ def _check_overwrite(path: Path, *, overwrite: bool) -> None:
         )
 
 
-class _MergedParquetPool:
-    """Manages atomic ParquetWriter instances for --merge exports."""
+class _ParquetSink:
+    """Writes exported Arrow tables atomically (merged or per-subtrial)."""
 
     def __init__(
         self,
@@ -95,32 +109,59 @@ class _MergedParquetPool:
         pq,
         *,
         compression: str | None,
+        merge: bool,
         overwrite: bool,
     ) -> None:
         self._dest = dest
         self._pq = pq
         self._compression = compression
+        self._merge = merge
         self._overwrite = overwrite
         self._stack = ExitStack()
         self._writers: dict[str, tuple[Any, Path]] = {}
+        self._files: list[str] = []
 
-    def __enter__(self) -> _MergedParquetPool:
+    def __enter__(self) -> _ParquetSink:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self._stack.__exit__(exc_type, exc, tb)
 
-    def check_target(self, tree_name: str) -> None:
-        if tree_name not in self._writers:
-            _check_overwrite(
-                self._dest / f"{tree_name}.parquet", overwrite=self._overwrite
-            )
+    def _target_path(
+        self, tree_name: str, trial_num: int, subtrial: int
+    ) -> Path:
+        if self._merge:
+            return self._dest / f"{tree_name}.parquet"
+        return (
+            self._dest
+            / tree_name
+            / f"trial_{trial_num}"
+            / f"subtrial_{subtrial}.parquet"
+        )
+
+    def check_target(
+        self, tree_name: str, trial_num: int, subtrial: int
+    ) -> None:
+        if self._merge and tree_name in self._writers:
+            return
+        _check_overwrite(
+            self._target_path(tree_name, trial_num, subtrial),
+            overwrite=self._overwrite,
+        )
 
     def write(
         self, tree_name: str, table, *, trial_num: int, subtrial: int
     ) -> None:
+        out_file = self._target_path(tree_name, trial_num, subtrial)
+        if not self._merge:
+            with atomic_target(out_file) as tmp:
+                self._pq.write_table(
+                    table, tmp, compression=self._compression
+                )
+            self._files.append(str(out_file))
+            return
+
         if tree_name not in self._writers:
-            out_file = self._dest / f"{tree_name}.parquet"
             tmp = self._stack.enter_context(atomic_target(out_file))
             writer = self._stack.enter_context(
                 self._pq.ParquetWriter(
@@ -139,9 +180,11 @@ class _MergedParquetPool:
 
     @property
     def output_files(self) -> list[str]:
-        return [
-            str(self._writers[name][1]) for name in sorted(self._writers)
-        ]
+        if self._merge:
+            return [
+                str(self._writers[name][1]) for name in sorted(self._writers)
+            ]
+        return list(self._files)
 
 
 def _tree_to_table(
@@ -151,10 +194,10 @@ def _tree_to_table(
     subtrial: int,
     columns: list[str] | None,
     float32: bool,
-    ak,
-    np,
-    pa,
+    deps: _ParquetDeps,
 ):
+    """Convert one ROOT TTree into a flat Arrow table with trial metadata."""
+    ak, np, pa = deps.ak, deps.np, deps.pa
     selected_cols = _select_columns(tree, columns)
     if selected_cols is None:
         arrays = tree.arrays(library="ak")
@@ -170,7 +213,9 @@ def _tree_to_table(
     )
     if selected_cols is not None:
         table = table.select(selected_cols)
-    nested = [f.name for f in table.schema if pa.types.is_nested(f.type)]
+    nested = [
+        field.name for field in table.schema if pa.types.is_nested(field.type)
+    ]
     if nested:
         raise ValueError(
             f"Tree {tree.name!r} has nested/jagged branches: {nested}"
@@ -178,10 +223,10 @@ def _tree_to_table(
 
     if float32:
         cols = [
-            table.column(i).cast(pa.float32())
+            table.column(idx).cast(pa.float32())
             if pa.types.is_float64(field.type)
-            else table.column(i)
-            for i, field in enumerate(table.schema)
+            else table.column(idx)
+            for idx, field in enumerate(table.schema)
         ]
         table = pa.table(cols, names=table.column_names)
 
@@ -206,6 +251,7 @@ def _tree_to_table(
 
 
 def _safe_tree_name(name: str) -> str:
+    """Validate that a TTree name is a single safe path component."""
     if (
         not name
         or name in (".", "..")
@@ -218,6 +264,7 @@ def _safe_tree_name(name: str) -> str:
 
 
 def _select_trees(root_file, requested: list[str] | None) -> list[str]:
+    """Return validated TTree/RNTuple names to export from ``root_file``."""
     available = {
         name: cls
         for name, cls in root_file.classnames(cycle=False).items()
@@ -236,6 +283,42 @@ def _select_trees(root_file, requested: list[str] | None) -> list[str]:
     return [_safe_tree_name(name) for name in selected]
 
 
+def _export_recon_file(
+    recon: Path,
+    *,
+    trial: Trial,
+    subtrial: int,
+    trees: list[str] | None,
+    col_patterns: list[str] | None,
+    float32: bool,
+    sink: _ParquetSink,
+    rows_by_tree: dict[str, int],
+    deps: _ParquetDeps,
+) -> None:
+    """Export all selected TTrees from one recon ROOT file into ``sink``."""
+    with deps.uproot.open(recon) as root_file:
+        selected = _select_trees(root_file, trees)
+        if not selected:
+            raise ValueError(f"No data TTrees found in {recon}")
+        for tree_name in selected:
+            sink.check_target(tree_name, trial.trial_num, subtrial)
+            table = _tree_to_table(
+                root_file[tree_name],
+                trial=trial,
+                subtrial=subtrial,
+                columns=col_patterns,
+                float32=float32,
+                deps=deps,
+            )
+            sink.write(
+                tree_name,
+                table,
+                trial_num=trial.trial_num,
+                subtrial=subtrial,
+            )
+            rows_by_tree[tree_name] += table.num_rows
+
+
 def export_run(
     run_dir: Path | str,
     *,
@@ -249,6 +332,7 @@ def export_run(
     overwrite: bool = False,
     query_lsf: bool = True,
 ) -> dict:
+    """Export recon ROOT trees from a run directory into Parquet files."""
     if compression not in PARQUET_COMPRESSIONS:
         raise ValueError(
             f"Unsupported compression {compression!r};"
@@ -257,7 +341,7 @@ def export_run(
     col_patterns = _parse_columns(columns)
     pq_compression = None if compression == "none" else compression
 
-    ak, np, pa, pq, uproot = _require_parquet_deps()
+    deps = _require_parquet_deps()
     run_paths = RunPaths(Path(run_dir))
     status = refresh_run_status(run_paths.root, query_lsf_queue=query_lsf)
     if not allow_incomplete and status.state != "complete":
@@ -272,12 +356,15 @@ def export_run(
 
     dest = Path(out_dir) if out_dir is not None else run_paths.root / "parquet"
     rows_by_tree: dict[str, int] = defaultdict(int)
-    files: list[str] = []
-    with _MergedParquetPool(
-        dest, pq, compression=pq_compression, overwrite=overwrite
-    ) as pool:
-        for tpaths, trial, job in run_paths.iter_jobs():
-            recon = tpaths.recon(job.subtrial)
+    with _ParquetSink(
+        dest,
+        deps.pq,
+        compression=pq_compression,
+        merge=merge,
+        overwrite=overwrite,
+    ) as sink:
+        for trial_paths, trial, job in run_paths.iter_jobs():
+            recon = trial_paths.recon(job.subtrial)
             if allow_incomplete and (
                 job.state != "complete" or not recon.is_file()
             ):
@@ -287,47 +374,18 @@ def export_run(
                     f"Missing recon output for trial {trial.trial_num}"
                     f" subtrial {job.subtrial}: {recon}"
                 )
-            with uproot.open(recon) as root_file:
-                selected = _select_trees(root_file, trees)
-                if not selected:
-                    raise ValueError(f"No data TTrees found in {recon}")
-                for tree_name in selected:
-                    if merge:
-                        pool.check_target(tree_name)
-                    else:
-                        out_file = (
-                            dest
-                            / tree_name
-                            / f"trial_{trial.trial_num}"
-                            / f"subtrial_{job.subtrial}.parquet"
-                        )
-                        _check_overwrite(out_file, overwrite=overwrite)
-                    table = _tree_to_table(
-                        root_file[tree_name],
-                        trial=trial,
-                        subtrial=job.subtrial,
-                        columns=col_patterns,
-                        float32=float32,
-                        ak=ak,
-                        np=np,
-                        pa=pa,
-                    )
-                    if merge:
-                        pool.write(
-                            tree_name,
-                            table,
-                            trial_num=trial.trial_num,
-                            subtrial=job.subtrial,
-                        )
-                    else:
-                        with atomic_target(out_file) as tmp:
-                            pq.write_table(
-                                table, tmp, compression=pq_compression
-                            )
-                        files.append(str(out_file))
-                    rows_by_tree[tree_name] += table.num_rows
-        if merge:
-            files.extend(pool.output_files)
+            _export_recon_file(
+                recon,
+                trial=trial,
+                subtrial=job.subtrial,
+                trees=trees,
+                col_patterns=col_patterns,
+                float32=float32,
+                sink=sink,
+                rows_by_tree=rows_by_tree,
+                deps=deps,
+            )
+        files = sink.output_files
 
     if not files:
         raise ValueError(f"No completed recon ROOT files found in {run_dir}")

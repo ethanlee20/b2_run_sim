@@ -145,7 +145,7 @@ def test_guardrails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     assert _disp(gd, "put-campaign c1 train det_mu", SAMPLE_YAML)[0] == 0
     assert _disp(gd, "setup c1 train")[0] == 0
 
-    monkeypatch.setattr("b2_run_sim.gate._disk_pct", lambda _: 90.0)
+    monkeypatch.setattr("b2_run_sim.gate.disk_used_pct", lambda _: 90.0)
     code, res = _disp(gd, "submit c1 train")
     assert code == 1 and res is not None and "Disk" in res["issues"][0]
 
@@ -569,7 +569,7 @@ def test_gate_doctor_and_init_verify(
     )
     assert r_ok.exit_code == 0 and json.loads(r_ok.output)["ok"]
 
-    monkeypatch.setattr("b2_run_sim.gate_admin._disk_pct", lambda _: 95.0)
+    monkeypatch.setattr("b2_run_sim.gate_admin.disk_used_pct", lambda _: 95.0)
     r_fail = runner.invoke(
         app,
         [
@@ -768,13 +768,13 @@ def test_security_hardening_s1_to_s7(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     from b2_run_sim.export import _safe_tree_name
-    from b2_run_sim.gate import _safe
+    from b2_run_sim.gate import safe_subpath
 
-    # S2: _safe rejects absolute paths and '..' traversal
+    # S2: safe_subpath rejects absolute paths and '..' traversal
     with pytest.raises(ValueError):
-        _safe(tmp_path, "/etc/passwd")
+        safe_subpath(tmp_path, "/etc/passwd")
     with pytest.raises(ValueError):
-        _safe(tmp_path, "sub/../esc")
+        safe_subpath(tmp_path, "sub/../esc")
 
     # S2: internal symlink inside root must be rejected (when OS permits symlinks)
     (tmp_path / "real.parquet").write_bytes(b"PAR1")
@@ -785,7 +785,7 @@ def test_security_hardening_s1_to_s7(
         pass
     else:
         with pytest.raises(ValueError, match="Symlink forbidden"):
-            _safe(tmp_path, "link.parquet")
+            safe_subpath(tmp_path, "link.parquet")
 
     # S6: unsafe TTree names rejected
     for bad_tree in ("", ".", "..", "a/b", "a\\b", "../evil"):
@@ -879,10 +879,10 @@ def test_security_hardening_s1_to_s7(
     assert _disp(gd, "put-campaign c1 s1 det_mu", SAMPLE_YAML)[0] == 1
 
     # S6: gated export respects max_disk_pct
-    monkeypatch.setattr("b2_run_sim.gate._disk_pct", lambda _: 95.0)
+    monkeypatch.setattr("b2_run_sim.gate.disk_used_pct", lambda _: 95.0)
     code, res = _disp(gd, "export c1 s2 --allow-incomplete --no-bjobs")
     assert code == 1 and res is not None and "Disk exceeds" in res["issues"][0]
-    monkeypatch.setattr("b2_run_sim.gate._disk_pct", lambda _: 10.0)
+    monkeypatch.setattr("b2_run_sim.gate.disk_used_pct", lambda _: 10.0)
 
     # S5: command length cap + audit.log fail-closed on mutating verb
     assert _disp(gd, "info " + "a" * 5000)[0] == 1

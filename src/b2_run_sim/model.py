@@ -34,12 +34,14 @@ PARAM_PATTERN = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 def file_sha256(path: Path | str) -> str:
+    """Return the hex SHA-256 digest of a file."""
     with open(path, "rb") as f:
         return file_digest(f, "sha256").hexdigest()
 
 
 @contextmanager
 def atomic_target(path: Path | str) -> Iterator[Path]:
+    """Yield a sibling temp file path and atomically replace ``path`` on exit."""
     dst = Path(path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
@@ -56,6 +58,7 @@ def atomic_target(path: Path | str) -> Iterator[Path]:
 
 
 def atomic_write(path: Path | str, text: str) -> None:
+    """Write UTF-8 text atomically via a sibling temp file."""
     with atomic_target(path) as tmp:
         tmp.write_text(text, encoding="utf-8")
 
@@ -66,6 +69,7 @@ def tail_lines(
     *,
     max_bytes: int = 65536,
 ) -> list[str]:
+    """Return up to the last ``max_lines`` lines of a text file."""
     if max_lines <= 0:
         return []
     path = Path(path)
@@ -85,10 +89,11 @@ def tail_lines(
 
 
 def format_error(exc: Exception) -> list[str]:
+    """Format a Pydantic or standard exception into issue strings."""
     if isinstance(exc, ValidationError):
         issues = []
         for err in exc.errors():
-            loc = ".".join(str(p) for p in err.get("loc", ()))
+            loc = ".".join(str(part) for part in err.get("loc", ()))
             msg = err.get("msg", str(err))
             issues.append(f"{loc}: {msg}" if loc else msg)
         return issues or [str(exc)]
@@ -96,6 +101,7 @@ def format_error(exc: Exception) -> list[str]:
 
 
 def decay_template_parameters(text: str) -> set[str]:
+    """Return all ``{name}`` placeholder names found in a decay template."""
     return set(PARAM_PATTERN.findall(text))
 
 
@@ -174,9 +180,11 @@ class RunPaths:
 
     def trial_dirs(self) -> list[Path]:
         dirs = [
-            p for p in self.root.iterdir() if p.is_dir() and p.name.isdigit()
+            path
+            for path in self.root.iterdir()
+            if path.is_dir() and path.name.isdigit()
         ]
-        return sorted(dirs, key=lambda p: int(p.name))
+        return sorted(dirs, key=lambda path: int(path.name))
 
     def iter_jobs(self) -> Iterator[tuple[TrialPaths, Trial, JobRecord]]:
         """Yield ``(trial_paths, trial, job)`` across all trial directories."""
@@ -427,14 +435,16 @@ class Campaign(BaseModel):
 
     def _validate_ccd(self, cfg: CCDSampling) -> None:
         active_dim = sum(
-            1 for b in self.parameter_bounds.values() if b.left < b.right
+            1
+            for bound in self.parameter_bounds.values()
+            if bound.left < bound.right
         )
         if active_dim < 2:
             raise ValueError(
                 "ccd sampling requires at least 2 varying parameters"
             )
-        max_w = max(cfg.corner_weight, cfg.face_weight, cfg.center_weight)
-        if self.seed is None and max_w > 1:
+        max_weight = max(cfg.corner_weight, cfg.face_weight, cfg.center_weight)
+        if self.seed is None and max_weight > 1:
             raise ValueError(
                 "weighted ccd sampling requires a seed for distinct"
                 " per-trial RNG seeds"
@@ -478,7 +488,9 @@ class Campaign(BaseModel):
         if isinstance(self.sampling, GridSampling):
             return prod(self.sampling.counts.values())
         active_dim = sum(
-            1 for b in self.parameter_bounds.values() if b.left < b.right
+            1
+            for bound in self.parameter_bounds.values()
+            if bound.left < bound.right
         )
         return (
             self.sampling.corner_weight * (2**active_dim)

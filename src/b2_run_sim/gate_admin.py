@@ -26,14 +26,14 @@ from .gate import (
     NAME_RE,
     GateConfig,
     ProfilePaths,
-    _disk_pct,
-    _name,
-    _profile_description,
-    _profile_files,
-    _profile_schema,
-    _safe,
     authorized_keys_prefix,
+    disk_used_pct,
     install_readonly,
+    profile_description,
+    profile_files,
+    profile_schema,
+    safe_subpath,
+    validate_name,
 )
 from .model import atomic_write, file_sha256
 from .params import ProfileParamsSchema
@@ -51,10 +51,12 @@ SSH_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:@/-]+$")
 
 
 def _check(name: str, status: CheckStatus, detail: str) -> dict[str, str]:
+    """Build one structured diagnostic check result dict."""
     return {"name": name, "status": status, "detail": detail}
 
 
 def _extract_dispatch_python(dispatch_sh: Path) -> str:
+    """Parse the Python executable path from ``dispatch.sh``'s ``exec`` line."""
     if dispatch_sh.is_file():
         for line in dispatch_sh.read_text("utf-8").splitlines():
             if line.startswith("exec "):
@@ -64,21 +66,24 @@ def _extract_dispatch_python(dispatch_sh: Path) -> str:
     return sys.executable
 
 
-def _check_permissions(gd: Path) -> dict[str, str]:
+def _check_permissions(gate_path: Path) -> dict[str, str]:
+    """Verify POSIX permissions on ``gate_dir``, ``gate.yaml``, and ``dispatch.sh``."""
     if os.name == "nt":
         return _check(
             "permissions", "skip", "POSIX permission checks skipped on Windows"
         )
-    gate_yaml = gd / "gate.yaml"
-    dispatch = gd / "dispatch.sh"
-    missing = [p.name for p in (gd, gate_yaml, dispatch) if not p.exists()]
+    gate_yaml = gate_path / "gate.yaml"
+    dispatch = gate_path / "dispatch.sh"
+    missing = [
+        path.name for path in (gate_path, gate_yaml, dispatch) if not path.exists()
+    ]
     if missing:
         return _check(
             "permissions", "fail", f"Missing required files: {missing}"
         )
 
     modes = {
-        "gate_dir": stat.S_IMODE(gd.stat().st_mode),
+        "gate_dir": stat.S_IMODE(gate_path.stat().st_mode),
         "gate.yaml": stat.S_IMODE(gate_yaml.stat().st_mode),
         "dispatch.sh": stat.S_IMODE(dispatch.stat().st_mode),
     }
@@ -86,15 +91,15 @@ def _check_permissions(gd: Path) -> dict[str, str]:
         return _check(
             "permissions", "fail", "dispatch.sh is not executable (chmod 700)"
         )
-    writable = [k for k, m in modes.items() if m & 0o022]
+    writable = [k for k, mode in modes.items() if mode & 0o022]
     if writable:
         return _check(
             "permissions",
             "fail",
             f"Group/world writable (security risk): {', '.join(writable)}",
         )
-    broad = [k for k, m in modes.items() if m & 0o077]
-    summary = " ".join(f"{k}=0{m:03o}" for k, m in modes.items())
+    broad = [k for k, mode in modes.items() if mode & 0o077]
+    summary = " ".join(f"{k}=0{mode:03o}" for k, mode in modes.items())
     if broad:
         return _check(
             "permissions",
@@ -105,10 +110,11 @@ def _check_permissions(gd: Path) -> dict[str, str]:
 
 
 def _check_disk(cfg: GateConfig) -> dict[str, str]:
-    wd = cfg.work_dir_path
-    if not wd.is_dir():
-        return _check("disk", "fail", f"work_dir does not exist: {wd}")
-    pct = _disk_pct(wd)
+    """Check that ``work_dir`` exists and disk usage is below ``max_disk_pct``."""
+    work_path = cfg.work_dir_path
+    if not work_path.is_dir():
+        return _check("disk", "fail", f"work_dir does not exist: {work_path}")
+    pct = disk_used_pct(work_path)
     if pct >= cfg.max_disk_pct:
         return _check(
             "disk",
@@ -126,11 +132,14 @@ def _check_disk(cfg: GateConfig) -> dict[str, str]:
     )
 
 
-def _check_profiles(gd: Path) -> dict[str, str]:
-    prof_root = gd / "profiles"
-    if not prof_root.is_dir():
-        return _check("profiles", "fail", f"profiles dir missing: {prof_root}")
-    entries = sorted(prof_root.iterdir())
+def _check_profiles(gate_path: Path) -> dict[str, str]:
+    """Validate installed profiles, schemas, and read-only file permissions."""
+    profiles_root = gate_path / "profiles"
+    if not profiles_root.is_dir():
+        return _check(
+            "profiles", "fail", f"profiles dir missing: {profiles_root}"
+        )
+    entries = sorted(profiles_root.iterdir())
     if not entries:
         return _check(
             "profiles",
@@ -146,18 +155,18 @@ def _check_profiles(gd: Path) -> dict[str, str]:
                 "profiles", "fail", f"Invalid profile entry: {entry.name!r}"
             )
         try:
-            sim, rec = _profile_files(gd, entry.name)
-            schema_p, _ = _profile_schema(sim.parent)
+            sim_path, recon_path = profile_files(gate_path, entry.name)
+            schema_path, _ = profile_schema(sim_path.parent)
         except Exception as exc:
             return _check("profiles", "fail", f"{entry.name}: {exc}")
         names.append(entry.name)
         if os.name != "nt":
-            check_files = [sim, rec]
-            if schema_p is not None:
-                check_files.append(schema_p)
-            for p in check_files:
-                if stat.S_IMODE(p.stat().st_mode) & 0o222:
-                    writable.append(f"{entry.name}/{p.name}")
+            check_files = [sim_path, recon_path]
+            if schema_path is not None:
+                check_files.append(schema_path)
+            for path in check_files:
+                if stat.S_IMODE(path.stat().st_mode) & 0o222:
+                    writable.append(f"{entry.name}/{path.name}")
 
     if writable:
         return _check(
@@ -173,6 +182,7 @@ def _check_profiles(gd: Path) -> dict[str, str]:
 
 
 def _check_parquet_deps(dispatch_sh: Path) -> dict[str, str]:
+    """Check whether ``uproot`` and ``pyarrow`` are importable by the gate venv."""
     py = _extract_dispatch_python(dispatch_sh)
     try:
         proc = subprocess.run(
@@ -198,6 +208,7 @@ def _check_parquet_deps(dispatch_sh: Path) -> dict[str, str]:
 
 
 def _posix_bash_available() -> bool:
+    """Return True on POSIX systems where ``bash`` is on ``PATH``."""
     return os.name != "nt" and shutil.which("bash") is not None
 
 
@@ -207,6 +218,7 @@ def _run_bash(
     timeout: int,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """Run ``bash`` non-interactively with ``stdin=DEVNULL`` and timeout."""
     env = os.environ if extra_env is None else {**os.environ, **extra_env}
     return subprocess.run(
         ["bash", *args],
@@ -226,6 +238,7 @@ def _check_dispatch_cmd(
     command: str,
     expect_ok: bool,
 ) -> dict[str, str]:
+    """Execute ``dispatch.sh`` with ``SSH_ORIGINAL_COMMAND`` and verify JSON."""
     if not _posix_bash_available():
         return _check(name, "skip", "POSIX bash check skipped on Windows")
     if not dispatch_sh.is_file():
@@ -265,22 +278,25 @@ def _check_dispatch_cmd(
 
 
 def _check_dispatch_allow(dispatch_sh: Path) -> dict[str, str]:
+    """Verify ``dispatch.sh`` accepts the read-only ``info`` verb."""
     return _check_dispatch_cmd(
         dispatch_sh, name="dispatch_allow", command="info", expect_ok=True
     )
 
 
 def _check_dispatch_deny(dispatch_sh: Path) -> dict[str, str]:
+    """Verify ``dispatch.sh`` rejects arbitrary shell commands."""
     return _check_dispatch_cmd(
         dispatch_sh, name="dispatch_deny", command="bash -c id", expect_ok=False
     )
 
 
 def _check_lsf_env(cfg: GateConfig) -> dict[str, str]:
+    """Verify LSF environment loading exposes ``LSF_ENVDIR`` and LSF CLIs."""
     if not _posix_bash_available():
         return _check("lsf_env", "skip", "POSIX LSF check skipped on Windows")
     if not cfg.lsf_profile:
-        found = [c for c in ("bsub", "bjobs", "bkill") if shutil.which(c)]
+        found = [cmd for cmd in ("bsub", "bjobs", "bkill") if shutil.which(cmd)]
         if len(found) == 3:
             return _check(
                 "lsf_env",
@@ -307,14 +323,14 @@ def _check_lsf_env(cfg: GateConfig) -> dict[str, str]:
         return _check("lsf_env", "fail", f"Unexpected LSF probe output: {parts}")
     envdir, bsub, bjobs, bkill = parts
     missing = [
-        k
-        for k, v in (
+        key
+        for key, val in (
             ("LSF_ENVDIR", envdir),
             ("bsub", bsub),
             ("bjobs", bjobs),
             ("bkill", bkill),
         )
-        if not v
+        if not val
     ]
     if missing:
         return _check(
@@ -327,7 +343,10 @@ def _check_lsf_env(cfg: GateConfig) -> dict[str, str]:
     )
 
 
-def _check_basf2_env(cfg: GateConfig, *, check_b2: bool = True) -> dict[str, str]:
+def _check_basf2_env(
+    cfg: GateConfig, *, check_b2: bool = True
+) -> dict[str, str]:
+    """Verify non-interactive ``b2setup`` loads ``basf2`` cleanly."""
     if not _posix_bash_available():
         return _check(
             "basf2_env", "skip", "POSIX basf2 check skipped on Windows"
@@ -370,27 +389,29 @@ def _check_basf2_env(cfg: GateConfig, *, check_b2: bool = True) -> dict[str, str
 def _check_authorized_keys(
     dispatch_sh: Path, auth_keys_path: Path | None = None
 ) -> dict[str, str]:
-    ak = (
+    """Inspect ``authorized_keys`` for a locked-down ``dispatch.sh`` entry."""
+    auth_keys = (
         Path(auth_keys_path).expanduser()
         if auth_keys_path is not None
         else Path.home() / ".ssh" / "authorized_keys"
     )
-    if not ak.is_file():
+    if not auth_keys.is_file():
         return _check(
             "authorized_keys",
             "warn",
-            f"{ak} not found; add the authorized_keys_prefix from gate init",
+            f"{auth_keys} not found;"
+            " add the authorized_keys_prefix from gate init",
         )
     needle = f'command="{dispatch_sh}"'
     matched_opts: str | None = None
-    for raw in ak.read_text("utf-8", errors="replace").splitlines():
+    for raw in auth_keys.read_text("utf-8", errors="replace").splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        m = KEY_TYPE_RE.search(line)
-        if not m:
+        match = KEY_TYPE_RE.search(line)
+        if not match:
             continue
-        opts = line[: m.start()].strip()
+        opts = line[: match.start()].strip()
         if needle in opts:
             matched_opts = opts
             break
@@ -399,7 +420,7 @@ def _check_authorized_keys(
         return _check(
             "authorized_keys",
             "warn",
-            f"No entry with {needle} found in {ak}",
+            f"No entry with {needle} found in {auth_keys}",
         )
     bare = re.sub(r'"(?:\\.|[^"\\])*"', "", matched_opts)
     tokens = {tok.strip() for tok in bare.split(",") if tok.strip()}
@@ -438,7 +459,7 @@ def verify_gate_core(gate_dir: Path | str) -> list[dict[str, str]]:
         _check_dispatch_deny(dispatch_sh),
         _check_lsf_env(cfg),
     ]
-    failed = [c for c in checks if c["status"] == "fail"]
+    failed = [check for check in checks if check["status"] == "fail"]
     if failed:
         msgs = "; ".join(f"{c['name']}: {c['detail']}" for c in failed)
         raise RuntimeError(f"Gate verification failed: {msgs}")
@@ -452,15 +473,15 @@ def gate_doctor(
     authorized_keys: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run all human-side diagnostics on an initialized gate directory."""
-    gd = Path(gate_dir).expanduser().resolve()
+    gate_path = Path(gate_dir).expanduser().resolve()
     checks: list[dict[str, str]] = []
     try:
-        cfg = GateConfig.load(gd)
+        cfg = GateConfig.load(gate_path)
     except Exception as exc:
         checks.append(_check("config", "fail", str(exc)))
         return {
             "ok": False,
-            "gate_dir": str(gd),
+            "gate_dir": str(gate_path),
             "summary": {"pass": 0, "warn": 0, "fail": 1, "skip": 0},
             "checks": checks,
         }
@@ -469,42 +490,46 @@ def gate_doctor(
         _check("config", "pass", f"gate.yaml loaded (work_dir={cfg.work_dir})")
     )
     dispatch_sh = cfg.gate_dir_path / "dispatch.sh"
-    ak_path = Path(authorized_keys) if authorized_keys is not None else None
+    auth_keys_path = (
+        Path(authorized_keys) if authorized_keys is not None else None
+    )
     checks.extend(
         [
-            _check_permissions(gd),
+            _check_permissions(gate_path),
             _check_disk(cfg),
-            _check_profiles(gd),
+            _check_profiles(gate_path),
             _check_parquet_deps(dispatch_sh),
             _check_dispatch_allow(dispatch_sh),
             _check_dispatch_deny(dispatch_sh),
             _check_lsf_env(cfg),
             _check_basf2_env(cfg, check_b2=check_b2),
-            _check_authorized_keys(dispatch_sh, ak_path),
+            _check_authorized_keys(dispatch_sh, auth_keys_path),
         ]
     )
     summary = {
-        k: sum(1 for c in checks if c["status"] == k)
-        for k in ("pass", "warn", "fail", "skip")
+        status_key: sum(1 for check in checks if check["status"] == status_key)
+        for status_key in ("pass", "warn", "fail", "skip")
     }
     return {
         "ok": summary["fail"] == 0,
-        "gate_dir": str(gd),
+        "gate_dir": str(gate_path),
         "summary": summary,
         "checks": checks,
     }
 
 
-def _ssh_tok(val: str, label: str) -> str:
-    if not val or not SSH_TOKEN_RE.match(val):
-        raise ValueError(f"Invalid {label}: {val!r}")
-    return val
+def _ssh_token(value: str, label: str) -> str:
+    """Validate that an SSH config token has no whitespace or metacharacters."""
+    if not value or not SSH_TOKEN_RE.match(value):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    return value
 
 
-def _ssh_path(val: str, label: str) -> str:
-    if not val or "\n" in val or "\r" in val or '"' in val:
-        raise ValueError(f"Invalid {label}: {val!r}")
-    return val
+def _ssh_path(value: str, label: str) -> str:
+    """Validate that an SSH path string contains no newlines or quotes."""
+    if not value or "\n" in value or "\r" in value or '"' in value:
+        raise ValueError(f"Invalid {label}: {value!r}")
+    return value
 
 
 def gate_ssh_config(
@@ -526,31 +551,33 @@ def gate_ssh_config(
 
     Strictly read-only: never writes to ``~/.ssh/``.
     """
-    u = _ssh_tok(user, "user")
-    h = _ssh_tok(host, "host")
-    al = _ssh_tok(alias, "alias")
-    kp = _ssh_path(
-        key_path if key_path is not None else f"~/.ssh/id_{al.replace('-', '_')}",
-        "key_path",
+    safe_user = _ssh_token(user, "user")
+    safe_host = _ssh_token(host, "host")
+    safe_alias = _ssh_token(alias, "alias")
+    default_key = f"~/.ssh/id_{safe_alias.replace('-', '_')}"
+    safe_key_path = _ssh_path(
+        key_path if key_path is not None else default_key, "key_path"
     )
-    sock = _ssh_path(agent_sock, "agent_sock")
-    life = _ssh_tok(agent_lifetime, "agent_lifetime")
+    safe_sock = _ssh_path(agent_sock, "agent_sock")
+    safe_lifetime = _ssh_token(agent_lifetime, "agent_lifetime")
     if connect_timeout < 1:
         raise ValueError("connect_timeout must be >= 1")
 
     if dispatch_path is not None:
-        disp = _ssh_path(dispatch_path, "dispatch_path")
+        resolved_dispatch = _ssh_path(dispatch_path, "dispatch_path")
     else:
-        gd = Path(gate_dir).expanduser().resolve()
-        if (gd / "gate.yaml").is_file():
-            disp = str(GateConfig.load(gd).gate_dir_path / "dispatch.sh")
+        gate_path = Path(gate_dir).expanduser().resolve()
+        if (gate_path / "gate.yaml").is_file():
+            resolved_dispatch = str(
+                GateConfig.load(gate_path).gate_dir_path / "dispatch.sh"
+            )
         else:
-            disp = "/path/to/b2_ai_gate/dispatch.sh"
+            resolved_dispatch = "/path/to/b2_ai_gate/dispatch.sh"
 
     common = [
-        f"    IdentityFile {kp}",
+        f"    IdentityFile {safe_key_path}",
         "    IdentitiesOnly yes",
-        f"    IdentityAgent {sock}",
+        f"    IdentityAgent {safe_sock}",
         "    ControlMaster no",
         "    ControlPath none",
         f"    ConnectTimeout {connect_timeout}",
@@ -559,52 +586,72 @@ def gate_ssh_config(
         "    GSSAPIAuthentication no",
     ]
     blocks: list[str] = []
-    j_prefix: str | None = None
-    j_alias_out: str | None = None
+    jump_prefix: str | None = None
+    jump_alias_out: str | None = None
     if jump_host:
-        jh = _ssh_tok(jump_host, "jump_host")
-        ju = _ssh_tok(jump_user or u, "jump_user")
-        ja = _ssh_tok(jump_alias or f"{al}-jump", "jump_alias")
-        j_alias_out = ja
-        blocks.append(
-            "\n".join([f"Host {ja}", f"    HostName {jh}", f"    User {ju}", *common])
+        safe_jump_host = _ssh_token(jump_host, "jump_host")
+        safe_jump_user = _ssh_token(jump_user or safe_user, "jump_user")
+        safe_jump_alias = _ssh_token(
+            jump_alias or f"{safe_alias}-jump", "jump_alias"
         )
+        jump_alias_out = safe_jump_alias
         blocks.append(
             "\n".join(
                 [
-                    f"Host {al}",
-                    f"    HostName {h}",
-                    f"    User {u}",
-                    f"    ProxyJump {ja}",
+                    f"Host {safe_jump_alias}",
+                    f"    HostName {safe_jump_host}",
+                    f"    User {safe_jump_user}",
                     *common,
                 ]
             )
         )
-        j_prefix = (
-            f'restrict,port-forwarding,permitopen="{h}:22",command="/bin/false"'
+        blocks.append(
+            "\n".join(
+                [
+                    f"Host {safe_alias}",
+                    f"    HostName {safe_host}",
+                    f"    User {safe_user}",
+                    f"    ProxyJump {safe_jump_alias}",
+                    *common,
+                ]
+            )
+        )
+        jump_prefix = (
+            f'restrict,port-forwarding,permitopen="{safe_host}:22",'
+            'command="/bin/false"'
         )
     else:
         blocks.append(
-            "\n".join([f"Host {al}", f"    HostName {h}", f"    User {u}", *common])
+            "\n".join(
+                [
+                    f"Host {safe_alias}",
+                    f"    HostName {safe_host}",
+                    f"    User {safe_user}",
+                    *common,
+                ]
+            )
         )
 
-    t_prefix = authorized_keys_prefix(disp)
+    target_prefix = authorized_keys_prefix(resolved_dispatch)
     return {
         "ok": True,
-        "alias": al,
-        "jump_alias": j_alias_out,
+        "alias": safe_alias,
+        "jump_alias": jump_alias_out,
         "ssh_config": "\n\n".join(blocks) + "\n",
-        "jump_authorized_keys_prefix": j_prefix,
-        "target_authorized_keys_prefix": t_prefix,
+        "jump_authorized_keys_prefix": jump_prefix,
+        "target_authorized_keys_prefix": target_prefix,
         "commands": {
-            "keygen": f'ssh-keygen -t ed25519 -f {kp} -C "{al}"',
-            "unlock": (
-                f"chmod 700 ~/.ssh && rm -f {sock} && "
-                f"ssh-agent -a {sock} >/dev/null && "
-                f"SSH_AUTH_SOCK={sock} ssh-add -t {life} {kp}"
+            "keygen": (
+                f'ssh-keygen -t ed25519 -f {safe_key_path} -C "{safe_alias}"'
             ),
-            "revoke": f"SSH_AUTH_SOCK={sock} ssh-add -D",
-            "test": f"ssh -o BatchMode=yes {al} info",
+            "unlock": (
+                f"chmod 700 ~/.ssh && rm -f {safe_sock} && "
+                f"ssh-agent -a {safe_sock} >/dev/null && "
+                f"SSH_AUTH_SOCK={safe_sock} ssh-add -t {safe_lifetime}"
+                f" {safe_key_path}"
+            ),
+            "revoke": f"SSH_AUTH_SOCK={safe_sock} ssh-add -D",
+            "test": f"ssh -o BatchMode=yes {safe_alias} info",
         },
     }
 
@@ -666,6 +713,7 @@ def _diff_text(
     old_sha: str | None,
     new_sha: str | None,
 ) -> dict[str, Any]:
+    """Compute a unified diff and added/removed line counts between two texts."""
     old_lines = old_text.splitlines(keepends=True)
     new_lines = new_text.splitlines(keepends=True)
     diff_lines = list(
@@ -705,11 +753,11 @@ def format_profile_diff_raw(payload: dict[str, Any]) -> str:
         if not info["changed"]:
             lines.append(f"[{key}] unchanged")
             continue
-        old_s = (info["old_sha256"] or "<none>")[:12]
-        new_s = (info["new_sha256"] or "<none>")[:12]
+        old_sha_short = (info["old_sha256"] or "<none>")[:12]
+        new_sha_short = (info["new_sha256"] or "<none>")[:12]
         lines.append(
             f"[{key}] +{info['lines_added']}/-{info['lines_removed']} lines"
-            f" ({old_s} -> {new_s})"
+            f" ({old_sha_short} -> {new_sha_short})"
         )
         if info["diff"]:
             lines.append(info["diff"].rstrip("\n"))
@@ -731,50 +779,59 @@ def gate_update_profile(
         raise ValueError(
             "Provide at least one of sim, recon, params_schema, or description"
         )
-    gd = GateConfig.load(gate_dir).gate_dir_path
-    pname = _name(name, "profile")
-    sim_cur, rec_cur = _profile_files(gd, pname)
-    pp = ProfilePaths(_safe(gd / "profiles", pname))
-    schema_cur, _ = _profile_schema(pp.root)
+    gate_path = GateConfig.load(gate_dir).gate_dir_path
+    profile_name = validate_name(name, "profile")
+    sim_cur, recon_cur = profile_files(gate_path, profile_name)
+    profile_paths = ProfilePaths(
+        safe_subpath(gate_path / "profiles", profile_name)
+    )
+    schema_cur, _ = profile_schema(profile_paths.root)
 
     files: dict[str, dict[str, Any]] = {}
-    for key, fname, cur_p, prop in (
-        ("sim", pp.sim.name, sim_cur, sim),
-        ("recon", pp.recon.name, rec_cur, recon),
-        ("params_schema", pp.params_schema.name, schema_cur, params_schema),
+    for key, filename, current_path, proposed in (
+        ("sim", profile_paths.sim.name, sim_cur, sim),
+        ("recon", profile_paths.recon.name, recon_cur, recon),
+        (
+            "params_schema",
+            profile_paths.params_schema.name,
+            schema_cur,
+            params_schema,
+        ),
     ):
-        if prop is None:
+        if proposed is None:
             continue
-        sp = Path(prop).expanduser().resolve()
-        if not sp.is_file():
-            raise FileNotFoundError(f"Proposed {key} file not found: {sp}")
+        proposed_path = Path(proposed).expanduser().resolve()
+        if not proposed_path.is_file():
+            raise FileNotFoundError(
+                f"Proposed {key} file not found: {proposed_path}"
+            )
         if key == "params_schema":
-            ProfileParamsSchema.load(sp)
-        has_cur = cur_p is not None and cur_p.is_file()
-        old_text = cur_p.read_text("utf-8") if has_cur else ""
-        old_sha = file_sha256(cur_p) if has_cur else None
+            ProfileParamsSchema.load(proposed_path)
+        has_current = current_path is not None and current_path.is_file()
+        old_text = current_path.read_text("utf-8") if has_current else ""
+        old_sha = file_sha256(current_path) if has_current else None
         files[key] = _diff_text(
             old_text,
-            sp.read_text("utf-8"),
-            label=fname,
+            proposed_path.read_text("utf-8"),
+            label=filename,
             old_sha=old_sha,
-            new_sha=file_sha256(sp),
+            new_sha=file_sha256(proposed_path),
         )
 
     if description is not None:
-        old_desc = _profile_description(pp.root)
+        old_desc = profile_description(profile_paths.root)
         new_desc = description.strip()
         files["description"] = _diff_text(
             (old_desc + "\n") if old_desc else "",
             (new_desc + "\n") if new_desc else "",
-            label=pp.description.name,
+            label=profile_paths.description.name,
             old_sha=None,
             new_sha=None,
         )
 
     result: dict[str, Any] = {
         "ok": True,
-        "profile": pname,
+        "profile": profile_name,
         "changed": any(entry["changed"] for entry in files.values()),
         "applied": False,
         "files": files,
@@ -783,13 +840,13 @@ def gate_update_profile(
         return result
 
     for src, dst in (
-        (sim, pp.sim),
-        (recon, pp.recon),
-        (params_schema, pp.params_schema),
+        (sim, profile_paths.sim),
+        (recon, profile_paths.recon),
+        (params_schema, profile_paths.params_schema),
     ):
         if src is not None:
             install_readonly(src, dst)
     if description is not None:
-        atomic_write(pp.description, description.strip() + "\n")
+        atomic_write(profile_paths.description, description.strip() + "\n")
     result["applied"] = True
     return result

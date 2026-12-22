@@ -45,31 +45,34 @@ def write_wrapper(
     *,
     attempt: int = 1,
 ) -> Path:
-    q = shlex.quote
-    i = job.subtrial
-    wrapper = paths.wrapper(i)
+    """Write an executable bash wrapper running sim + recon for one subtrial."""
+    quote = shlex.quote
+    subtrial = job.subtrial
+    wrapper = paths.wrapper(subtrial)
 
     exports: list[str] = []
     if job.seed is not None:
-        exports.append(f"export B2_RUN_SIM_SEED={q(str(job.seed))}")
+        exports.append(f"export B2_RUN_SIM_SEED={quote(str(job.seed))}")
     if campaign.has_steer_params:
         params_file = RunPaths(paths.root.parent).steer_params
-        exports.append(f"export B2_RUN_SIM_PARAMS_JSON={q(str(params_file))}")
+        exports.append(
+            f"export B2_RUN_SIM_PARAMS_JSON={quote(str(params_file))}"
+        )
     keep_line = "true" if campaign.keep_sim else 'rm -f "$SIM_OUT"'
 
     lines = [
         "#!/usr/bin/env bash",
         "set -u",
         *exports,
-        f"LOG={q(str(paths.log(i)))}",
-        f"EXIT_FILE={q(str(paths.exit_code(i)))}",
-        f"STARTED_FILE={q(str(paths.started(i)))}",
-        f"SIM_STEER={q(str(campaign.sim_steer_path))}",
-        f"RECON_STEER={q(str(campaign.recon_steer_path))}",
-        f"DECAY={q(str(paths.decay))}",
-        f"SIM_OUT={q(str(paths.sim(i)))}",
-        f"RECON_OUT={q(str(paths.recon(i)))}",
-        f"NUM_EVENTS={q(str(trial.events_per_subtrial))}",
+        f"LOG={quote(str(paths.log(subtrial)))}",
+        f"EXIT_FILE={quote(str(paths.exit_code(subtrial)))}",
+        f"STARTED_FILE={quote(str(paths.started(subtrial)))}",
+        f"SIM_STEER={quote(str(campaign.sim_steer_path))}",
+        f"RECON_STEER={quote(str(campaign.recon_steer_path))}",
+        f"DECAY={quote(str(paths.decay))}",
+        f"SIM_OUT={quote(str(paths.sim(subtrial)))}",
+        f"RECON_OUT={quote(str(paths.recon(subtrial)))}",
+        f"NUM_EVENTS={quote(str(trial.events_per_subtrial))}",
         "cleanup() {",
         "  status=$?",
         '  printf "%s\\n" "$status" > "${EXIT_FILE}.tmp"',
@@ -100,6 +103,7 @@ def submit_job(
     dry_run: bool = False,
     backend: Backend = "lsf",
 ) -> SubmitResult:
+    """Submit a job wrapper via LSF ``bsub`` or run it locally with ``bash``."""
     if backend == "local":
         parts = ["bash", str(wrapper)]
         command = shlex.join(parts)
@@ -188,6 +192,7 @@ def query_lsf(job_ids: list[str]) -> dict[str, str] | None:
 
 
 def _read_exit_code(path: Path) -> int | None:
+    """Read an integer exit code from a job's exit file, or None if absent."""
     if not path.is_file():
         return None
     try:
@@ -196,20 +201,21 @@ def _read_exit_code(path: Path) -> int | None:
         return None
 
 
-def refresh_job(
+def refresh_job_status(
     paths: TrialPaths,
     job: JobRecord,
     *,
     lsf_states: dict[str, str] | None = None,
 ) -> JobRecord:
-    i = job.subtrial
-    recon = paths.recon(i)
+    """Reconcile one job's state from exit/output files and optional LSF status."""
+    subtrial = job.subtrial
+    recon = paths.recon(subtrial)
     recon_ok = recon.is_file() and recon.stat().st_size > 0
-    exit_code = _read_exit_code(paths.exit_code(i))
-    started = paths.started(i).is_file()
+    exit_code = _read_exit_code(paths.exit_code(subtrial))
+    started = paths.started(subtrial).is_file()
 
     job.exit_code = exit_code
-    job.log_path = str(paths.log(i))
+    job.log_path = str(paths.log(subtrial))
 
     if exit_code is not None:
         if exit_code == 0 and recon_ok:
@@ -259,17 +265,17 @@ def refresh_job(
 
 def active_job_ids(run_dir: Path | str) -> list[str]:
     """Return sorted numeric LSF job IDs currently submitted/running in a run."""
-    rdir = Path(run_dir)
-    if not rdir.is_dir():
+    run_path = Path(run_dir)
+    if not run_path.is_dir():
         return []
-    jids = {
+    job_ids = {
         job.job_id
-        for _, _, job in RunPaths(rdir).iter_jobs()
+        for _, _, job in RunPaths(run_path).iter_jobs()
         if job.state in ("submitted", "running")
         and job.job_id
         and job.job_id.isdigit()
     }
-    return sorted(jids)
+    return sorted(job_ids)
 
 
 def refresh_run_status(
@@ -277,47 +283,49 @@ def refresh_run_status(
     *,
     query_lsf_queue: bool = True,
 ) -> RunStatus:
+    """Reconcile all trial job records, persist ``status.json``, and return it."""
     run_paths = RunPaths(Path(run_dir))
     campaign = Campaign.from_run(run_paths.root)
-    dirs = run_paths.trial_dirs()
-    trials = [Trial.load(d) for d in dirs]
+    trial_dirs = run_paths.trial_dirs()
+    trials = [Trial.load(trial_dir) for trial_dir in trial_dirs]
 
     lsf_states: dict[str, str] | None = None
     if query_lsf_queue:
         active_ids = [
-            j.job_id
-            for t in trials
-            for j in t.jobs
-            if j.job_id
-            and j.job_id.isdigit()
-            and j.state not in ("complete", "failed")
+            job.job_id
+            for trial in trials
+            for job in trial.jobs
+            if job.job_id
+            and job.job_id.isdigit()
+            and job.state not in ("complete", "failed")
         ]
         if active_ids:
             lsf_states = query_lsf(active_ids)
 
-    for trial_dir, trial in zip(dirs, trials):
-        tpaths = TrialPaths(trial_dir)
+    for trial_dir, trial in zip(trial_dirs, trials):
+        trial_paths = TrialPaths(trial_dir)
         before = trial.model_dump()
         for job in trial.jobs:
-            refresh_job(tpaths, job, lsf_states=lsf_states)
+            refresh_job_status(trial_paths, job, lsf_states=lsf_states)
         if trial.model_dump() != before:
             trial.save(trial_dir)
 
-    t_counts = StateCounts.from_states(
-        (t.state for t in trials), total=campaign.num_trials
+    trial_counts = StateCounts.from_states(
+        (trial.state for trial in trials), total=campaign.num_trials
     )
-    j_counts = StateCounts.from_states(
-        (j.state for t in trials for j in t.jobs), total=campaign.jobs_total
+    job_counts = StateCounts.from_states(
+        (job.state for trial in trials for job in trial.jobs),
+        total=campaign.jobs_total,
     )
 
-    if t_counts.failed:
+    if trial_counts.failed:
         state: JobState = "failed"
         message = "one or more trials failed"
-    elif trials and t_counts.complete == campaign.num_trials:
+    elif trials and trial_counts.complete == campaign.num_trials:
         state, message = "complete", "all trials complete"
-    elif t_counts.running:
+    elif trial_counts.running:
         state, message = "running", "jobs running"
-    elif t_counts.submitted:
+    elif trial_counts.submitted:
         state, message = "submitted", "jobs submitted"
     else:
         state, message = "ready", "ready to submit"
@@ -325,8 +333,8 @@ def refresh_run_status(
     status = RunStatus(
         state=state,
         run_dir=str(run_paths.root),
-        trials=t_counts,
-        jobs=j_counts,
+        trials=trial_counts,
+        jobs=job_counts,
         message=message,
     )
     status.save(run_paths.root)

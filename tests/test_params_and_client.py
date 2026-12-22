@@ -410,6 +410,8 @@ def test_gate_client_retries_errors_and_end_to_end_mock(tmp_path: Path):
     )
     assert put_res["ok"]
     assert cli.setup("demo", "s1")["ok"]
+    # wait() returns immediately when 0 jobs are active (e.g. ready state)
+    assert cli.wait("demo", "s1")["status"]["state"] == "ready"
     sub = cli.submit("demo", "s1", dry_run=True)
     assert sub["planned_jobs"] == 2 and "jobs" not in sub
 

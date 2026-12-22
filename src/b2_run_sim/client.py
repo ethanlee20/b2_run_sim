@@ -60,6 +60,7 @@ def _default_runner(
     argv: list[str],
     stdin_bytes: bytes | None,
 ) -> tuple[int, bytes, bytes]:
+    """Run an external SSH command and return ``(returncode, stdout, stderr)``."""
     proc = subprocess.run(
         argv,
         input=stdin_bytes,
@@ -274,7 +275,7 @@ class GateClient:
         timeout_sec: float | None = None,
         on_poll: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        """Poll ``status`` until all jobs finish (complete or failed)."""
+        """Poll ``status`` until no jobs remain submitted or running."""
         start = time.monotonic()
         while True:
             res = self.status(campaign, split, query_lsf=True)
@@ -285,7 +286,7 @@ class GateClient:
             active = int(jobs.get("submitted", 0)) + int(
                 jobs.get("running", 0)
             )
-            if state == "complete" or (active == 0 and state == "failed"):
+            if state == "complete" or active == 0:
                 return res
             if timeout_sec is not None and (
                 time.monotonic() - start >= timeout_sec
