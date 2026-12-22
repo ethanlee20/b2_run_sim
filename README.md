@@ -1,6 +1,6 @@
 # b2_run_sim
 
-Agent-first Belle II (`basf2`) MC campaign executor for IBM Spectrum LSF (and local `bash`).
+Agent-first Belle II (`basf2`) MC campaign executor for IBM Spectrum LSF (and local `bash`), built so AI agents can assist with running `basf2` jobs while constraining them to safe, bounded behavior.
 
 - **AI agent (primary operator):** runs campaigns over a restricted SSH gate via `GateClient` or `b2-run-sim remote`. Commands emit pure JSON on `stdout` and exit non-zero on error; the package never calls an LLM.
 - **Human admin:** initializes the guardhouse on the server once, registers reviewed steering profiles, and unlocks the dedicated SSH key for bounded windows.
