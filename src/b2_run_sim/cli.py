@@ -45,11 +45,14 @@ def _emit(payload: dict, *, code: int = 0) -> None:
     raise typer.Exit(code=code)
 
 
-def _run(fn, *args, **kwargs) -> None:
+def _run(fn, *args, raw_formatter=None, **kwargs) -> None:
     try:
         payload = fn(*args, **kwargs)
     except _CLI_ERRORS as exc:
         _emit({"ok": False, "issues": format_error(exc)}, code=1)
+    if raw_formatter is not None and payload.get("ok", True):
+        typer.echo(raw_formatter(payload), nl=False)
+        raise typer.Exit(code=0)
     _emit(payload, code=0 if payload.get("ok", True) else 1)
 
 
@@ -109,30 +112,16 @@ def submit_cmd(
     )
 
 
-@app.command("poll")
-def poll_cmd(
-    run_dir: Path | None = None,
-    campaign: CampaignOpt = None,
-    bjobs: bool = True,
-) -> None:
-    """Refresh job ledger and print aggregate status."""
-    _run(
-        lambda: api.poll(
-            api.resolve_run_dir(run_dir, campaign), query_lsf=bjobs
-        )
-    )
-
-
-@app.command("report")
-def report_cmd(
+@app.command("status")
+def status_cmd(
     run_dir: Path | None = None,
     campaign: CampaignOpt = None,
     tail: Annotated[int, typer.Option(min=0)] = 20,
     bjobs: bool = True,
 ) -> None:
-    """Print status plus failed-job details."""
+    """Refresh job ledger and print aggregate status plus failed-job details."""
     _run(
-        lambda: api.report(
+        lambda: api.status(
             api.resolve_run_dir(run_dir, campaign),
             log_tail_lines=tail,
             query_lsf=bjobs,
@@ -157,8 +146,8 @@ def export_cmd(
             ),
         ),
     ] = None,
-    float32: bool = True,
-    compression: ParquetCompression = "snappy",
+    float32: bool = False,
+    compression: ParquetCompression = "zstd",
     merge: bool = False,
     allow_incomplete: bool = False,
     overwrite: bool = False,
@@ -197,7 +186,6 @@ app.add_typer(gate_app, name="gate")
 def gate_init_cmd(
     gate_dir: Path = gate.DEFAULT_GATE_DIR,
     work_dir: Path = gate.DEFAULT_WORK_DIR,
-    setup_script: Path | None = None,
     b2_release: str | None = None,
     b2_tools: Path | None = None,
     lsf_profile: Path | None = None,
@@ -230,7 +218,6 @@ def gate_init_cmd(
         gate.gate_init,
         gate_dir=gate_dir,
         work_dir=work_dir,
-        setup_script=setup_script,
         b2_release=b2_release,
         b2_tools=b2_tools,
         lsf_profile=lsf_profile,
@@ -293,27 +280,22 @@ def gate_ssh_config_cmd(
     ] = False,
 ) -> None:
     """Print ready-to-paste SSH config, authorized_keys, and agent snippets."""
-    try:
-        payload = gate_admin.gate_ssh_config(
-            user=user,
-            host=host,
-            alias=alias,
-            jump_host=jump_host,
-            jump_user=jump_user,
-            jump_alias=jump_alias,
-            key_path=key,
-            agent_sock=agent_sock,
-            dispatch_path=dispatch_path,
-            gate_dir=gate_dir,
-            connect_timeout=connect_timeout,
-            agent_lifetime=agent_lifetime,
-        )
-    except _CLI_ERRORS as exc:
-        _emit({"ok": False, "issues": format_error(exc)}, code=1)
-    if raw:
-        typer.echo(gate_admin.format_ssh_config_raw(payload), nl=False)
-        raise typer.Exit(code=0)
-    _emit(payload, code=0)
+    _run(
+        gate_admin.gate_ssh_config,
+        user=user,
+        host=host,
+        alias=alias,
+        jump_host=jump_host,
+        jump_user=jump_user,
+        jump_alias=jump_alias,
+        key_path=key,
+        agent_sock=agent_sock,
+        dispatch_path=dispatch_path,
+        gate_dir=gate_dir,
+        connect_timeout=connect_timeout,
+        agent_lifetime=agent_lifetime,
+        raw_formatter=gate_admin.format_ssh_config_raw if raw else None,
+    )
 
 
 @gate_app.command("add-profile")
@@ -379,22 +361,17 @@ def gate_update_profile_cmd(
     ] = False,
 ) -> None:
     """Preview unified diff (default) or apply updates to a gate profile."""
-    try:
-        payload = gate_admin.gate_update_profile(
-            gate_dir,
-            name,
-            sim=sim,
-            recon=recon,
-            params_schema=params_schema,
-            description=description,
-            apply=apply,
-        )
-    except _CLI_ERRORS as exc:
-        _emit({"ok": False, "issues": format_error(exc)}, code=1)
-    if raw:
-        typer.echo(gate_admin.format_profile_diff_raw(payload), nl=False)
-        raise typer.Exit(code=0)
-    _emit(payload, code=0)
+    _run(
+        gate_admin.gate_update_profile,
+        gate_dir,
+        name,
+        sim=sim,
+        recon=recon,
+        params_schema=params_schema,
+        description=description,
+        apply=apply,
+        raw_formatter=gate_admin.format_profile_diff_raw if raw else None,
+    )
 
 
 @gate_app.command("dispatch")

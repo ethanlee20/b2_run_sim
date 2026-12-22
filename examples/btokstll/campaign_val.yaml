@@ -8,9 +8,10 @@ keep_sim: false
 seed: 123
 max_jobs: 500
 total_num_events: 1000
-num_trials: 4
 num_subtrials_per_trial: 2
-sampling_type: random
+sampling:
+  type: random
+  num_trials: 4
 parameter_bounds:
   dC_7: [0, 0]
   dC_9: [-2, 1]

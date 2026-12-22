@@ -12,7 +12,7 @@ from typer.testing import CliRunner
 
 from b2_run_sim import (
     Campaign,
-    CCDConfig,
+    CCDSampling,
     Interval,
     Trial,
     TrialPaths,
@@ -20,10 +20,8 @@ from b2_run_sim import (
     derive_param_seed,
     export,
     plan,
-    poll,
-    report,
-    retry_failed,
     setup,
+    status,
     submit,
     validate,
 )
@@ -49,9 +47,8 @@ def write_campaign(root: Path, overrides: dict | None = None) -> Path:
         "seed": 7,
         "max_jobs": 10,
         "total_num_events": 4,
-        "num_trials": 2,
         "num_subtrials_per_trial": 2,
-        "sampling_type": "random",
+        "sampling": {"type": "random", "num_trials": 2},
         "parameter_bounds": {"a": [0, 1], "b": [1, 2]},
         "queue": "l",
         "keep_sim": True,
@@ -97,8 +94,9 @@ def test_validate_plan_setup_submit_dry_run(tmp_path: Path):
     assert sub["planned_jobs"] == 4
     assert sub["submitted_jobs"] == 0
 
-    assert poll(run_dir, query_lsf=False)["status"]["state"] == "ready"
-    assert report(run_dir, query_lsf=False)["failed_jobs"] == []
+    st = status(run_dir, query_lsf=False)
+    assert st["status"]["state"] == "ready"
+    assert st["failed_jobs"] == []
 
 
 def test_seeded_random_is_reproducible(tmp_path: Path):
@@ -113,14 +111,13 @@ def test_grid_sampling_and_examples_validate(tmp_path: Path):
     campaign = write_campaign(
         tmp_path,
         {
-            "sampling_type": "grid",
-            "num_trials": 3,
+            "sampling": {"type": "grid", "counts": {"a": 1, "b": 3}},
             "total_num_events": 6,
             "num_subtrials_per_trial": 1,
             "parameter_bounds": {"a": [0, 0], "b": [-1, 1]},
-            "parameter_grid_counts": {"a": 1, "b": 3},
         },
     )
+    assert plan(campaign)["num_trials"] == 3
     run_dir = Path(setup(campaign)["run_dir"])
     vals = [Trial.load(run_dir / str(i)).parameter_values for i in range(3)]
     assert vals == [
@@ -144,10 +141,8 @@ def test_grid_sampling_and_examples_validate(tmp_path: Path):
         {"split": "../escape"},
         {"queue": "   "},
         {
-            "sampling_type": "grid",
-            "num_trials": 2,
+            "sampling": {"type": "grid", "counts": {"a": 1, "b": 2}},
             "parameter_bounds": {"a": [0, 1], "b": [1, 2]},
-            "parameter_grid_counts": {"a": 1, "b": 2},
         },
     ],
 )
@@ -297,7 +292,7 @@ fi
             "keep_sim": False,
             "max_retries": 1,
             "total_num_events": 4,
-            "num_trials": 1,
+            "sampling": {"type": "random", "num_trials": 1},
             "num_subtrials_per_trial": 2,
         },
     )
@@ -316,21 +311,31 @@ fi
     assert p0.recon(0).is_file()
     assert not p0.sim(0).exists()
 
-    rep = report(run_dir, log_tail_lines=10, query_lsf=False)
+    rep = status(run_dir, log_tail_lines=10, query_lsf=False)
     assert len(rep["failed_jobs"]) == 1
     assert any(
         f"simulated crash for seed {fail_seed}" in line
         for line in rep["failed_jobs"][0]["log_tail"]
     )
 
-    r1 = retry_failed(
-        campaign, dry_run=False, yes=True, backend="local", verbose=False
+    r1 = submit(
+        campaign,
+        dry_run=False,
+        yes=True,
+        only_failed=True,
+        backend="local",
+        verbose=False,
     )
     assert r1["submitted_jobs"] == 1
     assert Trial.load(run_dir / "0").jobs[1].retries == 1
 
-    r2 = retry_failed(
-        campaign, dry_run=False, yes=True, backend="local", verbose=False
+    r2 = submit(
+        campaign,
+        dry_run=False,
+        yes=True,
+        only_failed=True,
+        backend="local",
+        verbose=False,
     )
     assert r2["submitted_jobs"] == 0
     assert r2["skipped_max_retries"] == 1
@@ -400,7 +405,7 @@ def test_cli_outputs_pure_json_even_when_verbose_or_failing(tmp_path: Path):
     assert res.exit_code == 1
     assert not json.loads(res.stdout)["ok"]
 
-    res = runner.invoke(app, ["poll", "--run-dir", str(tmp_path / "missing")])
+    res = runner.invoke(app, ["status", "--run-dir", str(tmp_path / "missing")])
     assert res.exit_code == 1
     assert not json.loads(res.stdout)["ok"]
 
@@ -447,6 +452,8 @@ def test_export_root_to_parquet(tmp_path: Path):
     _write_fake_recon_roots(run_dir)
     res = export(run_dir, query_lsf=False)
     assert res["ok"], res
+    assert res["compression"] == "zstd"
+    assert res["float32"] is False
     assert res["trees"] == ["gen", "reco"]
     assert res["files_written"] == 8
     assert res["rows_written"] == {"gen": 8, "reco": 3}
@@ -457,13 +464,13 @@ def test_export_root_to_parquet(tmp_path: Path):
     # Whole-tree load combines all trials cleanly with int32 trial_num/subtrial
     df_gen = pd.read_parquet(out_dir / "gen")
     assert len(df_gen) == 8
-    assert df_gen["M"].dtype == np.float32
+    assert df_gen["M"].dtype == np.float64
     assert df_gen["PDG"].dtype == np.int32
     assert list(df_gen["__eventType__"]) == ["signal"] * 8
     assert df_gen["trial_num"].dtype == np.int32
     assert df_gen["subtrial"].dtype == np.int32
-    assert df_gen["a"].dtype == np.float32
-    assert df_gen["b"].dtype == np.float32
+    assert df_gen["a"].dtype == np.float64
+    assert df_gen["b"].dtype == np.float64
     assert sorted(df_gen["trial_num"].unique().tolist()) == [0, 1]
 
     # Predicate pushdown on trial_num works cleanly
@@ -480,25 +487,25 @@ def test_export_root_to_parquet(tmp_path: Path):
     # Empty (0-row) subtrial reco file merges cleanly with non-empty ones
     df_reco = pd.read_parquet(out_dir / "reco")
     assert len(df_reco) == 3
-    assert df_reco["p"].dtype == np.float32
+    assert df_reco["p"].dtype == np.float64
 
     # Existing files require overwrite=True
     with pytest.raises(FileExistsError):
         export(run_dir, query_lsf=False)
 
-    # --no-float32 + --tree filter
-    out_f64 = tmp_path / "f64_out"
-    res64 = export(
+    # --float32 + --tree filter
+    out_f32 = tmp_path / "f32_out"
+    res32 = export(
         run_dir,
-        out_dir=out_f64,
+        out_dir=out_f32,
         trees=["reco"],
-        float32=False,
+        float32=True,
         query_lsf=False,
     )
-    assert res64["trees"] == ["reco"]
-    df_reco64 = pd.read_parquet(out_f64 / "reco")
-    assert df_reco64["p"].dtype == np.float64
-    assert df_reco64["a"].dtype == np.float64
+    assert res32["trees"] == ["reco"]
+    df_reco32 = pd.read_parquet(out_f32 / "reco")
+    assert df_reco32["p"].dtype == np.float32
+    assert df_reco32["a"].dtype == np.float32
 
     # CLI export returns pure JSON
     runner = CliRunner()
@@ -553,7 +560,7 @@ def test_export_columns_compression_and_merge(tmp_path: Path):
     assert list(df.columns) == ["PDG", "M", "trial_num", "subtrial", "a", "b"]
     assert "__eventType__" not in df.columns
     assert len(df) == 8
-    assert df["M"].dtype == np.float32
+    assert df["M"].dtype == np.float64
     assert df["PDG"].dtype == np.int32
 
     # Codec is ZSTD and predicate pushdown works on merged row groups
@@ -674,9 +681,8 @@ def _write_ccd_campaign(
         "seed": 1000,
         "max_jobs": 500,
         "total_num_events": 240,
-        "num_trials": 120,
         "num_subtrials_per_trial": 2,
-        "sampling_type": "ccd",
+        "sampling": {"type": "ccd"},
         "parameter_bounds": bounds,
         "queue": "l",
         "keep_sim": False,
@@ -727,12 +733,13 @@ def test_ccd_sampling_weights_fixed_params_and_rank(tmp_path: Path):
     }
     active = ["dC_7", "dC_9", "dC_10", "dC_7p", "dC_9p", "dC_10p"]
 
-    # Default omitted ccd block uses (1, 4, 8, half_fraction=False) -> 120 trials
+    # Default CCD sampling uses (1, 4, 8, half_fraction=False) -> 120 trials
     c_path = _write_ccd_campaign(tmp_path / "full", bounds)
     assert validate(c_path)["ok"]
     planned = plan(c_path)
     assert planned["ok"]
-    assert planned["ccd"] == CCDConfig().model_dump()
+    assert planned["num_trials"] == 120
+    assert planned["sampling"] == CCDSampling().model_dump()
 
     run_dir = Path(setup(c_path)["run_dir"])
     trials = [Trial.load(run_dir / str(i)) for i in range(120)]
@@ -755,16 +762,16 @@ def test_ccd_sampling_weights_fixed_params_and_rank(tmp_path: Path):
     explicit = _write_ccd_campaign(
         tmp_path / "full",
         bounds,
-        {"ccd": CCDConfig().model_dump()},
+        {"sampling": CCDSampling().model_dump()},
     )
     assert setup(explicit, exist_ok=True)["ok"]
     drifted = _write_ccd_campaign(
         tmp_path / "full",
         bounds,
         {
-            "num_trials": 100,
             "total_num_events": 200,
-            "ccd": {
+            "sampling": {
+                "type": "ccd",
                 "corner_weight": 1,
                 "face_weight": 2,
                 "center_weight": 12,
@@ -780,9 +787,9 @@ def test_ccd_sampling_weights_fixed_params_and_rank(tmp_path: Path):
         tmp_path / "half",
         bounds,
         {
-            "num_trials": 60,
             "total_num_events": 120,
-            "ccd": {
+            "sampling": {
+                "type": "ccd",
                 "corner_weight": 1,
                 "face_weight": 2,
                 "center_weight": 4,
@@ -802,42 +809,48 @@ def test_ccd_sampling_weights_fixed_params_and_rank(tmp_path: Path):
 @pytest.mark.parametrize(
     ("bounds", "overrides"),
     [
-        # ccd block disallowed on non-ccd sampling
+        # ccd options disallowed on random sampling
         (
             {"a": [0, 1], "b": [0, 1]},
             {
-                "sampling_type": "random",
-                "num_trials": 2,
                 "total_num_events": 4,
-                "ccd": {"corner_weight": 1},
+                "sampling": {
+                    "type": "random",
+                    "num_trials": 2,
+                    "corner_weight": 1,
+                },
             },
         ),
-        # parameter_grid_counts disallowed on ccd
+        # grid counts disallowed on ccd
         (
             {"a": [0, 1], "b": [0, 1]},
             {
-                "num_trials": 28,
                 "total_num_events": 56,
-                "parameter_grid_counts": {"a": 2, "b": 2},
+                "sampling": {"type": "ccd", "counts": {"a": 2, "b": 2}},
             },
         ),
-        # Wrong num_trials (2D default CCD expects 4*1 + 4*4 + 8 = 28)
+        # Top-level num_trials rejected (computed from CCD)
         (
             {"a": [0, 1], "b": [0, 1]},
-            {"num_trials": 20, "total_num_events": 40},
+            {"num_trials": 28, "total_num_events": 56},
+        ),
+        # total_num_events not divisible by auto-computed jobs_total (28 * 2 = 56)
+        (
+            {"a": [0, 1], "b": [0, 1]},
+            {"total_num_events": 40},
         ),
         # Fewer than 2 varying parameters
         (
             {"a": [0, 1], "b": [0, 0]},
-            {"num_trials": 10, "total_num_events": 20},
+            {"total_num_events": 20},
         ),
         # half_fraction requires d >= 5
         (
             {"a": [0, 1], "b": [0, 1], "c": [0, 1], "d": [0, 1]},
             {
-                "num_trials": 48,
                 "total_num_events": 96,
-                "ccd": {
+                "sampling": {
+                    "type": "ccd",
                     "corner_weight": 1,
                     "face_weight": 4,
                     "center_weight": 8,
@@ -848,7 +861,7 @@ def test_ccd_sampling_weights_fixed_params_and_rank(tmp_path: Path):
         # Weighted CCD requires seed
         (
             {"a": [0, 1], "b": [0, 1]},
-            {"num_trials": 28, "total_num_events": 56, "seed": None},
+            {"total_num_events": 56, "seed": None},
         ),
     ],
 )
@@ -867,10 +880,10 @@ def test_unweighted_ccd_allows_no_seed(tmp_path: Path):
         bounds,
         {
             "seed": None,
-            "num_trials": 9,
             "num_subtrials_per_trial": 1,
             "total_num_events": 18,
-            "ccd": {
+            "sampling": {
+                "type": "ccd",
                 "corner_weight": 1,
                 "face_weight": 1,
                 "center_weight": 1,
@@ -896,7 +909,7 @@ def test_hashed_seeds_disjoint_across_adjacent_and_named_splits(
             {
                 "split": split_name,
                 "seed": 820001 + idx,
-                "num_trials": 3,
+                "sampling": {"type": "random", "num_trials": 3},
                 "num_subtrials_per_trial": 4,
                 "total_num_events": 12,
                 "max_jobs": 50,
@@ -923,7 +936,7 @@ def test_hashed_seeds_disjoint_across_adjacent_and_named_splits(
             {
                 "split": "train",
                 "seed": seed_val,
-                "num_trials": 5,
+                "sampling": {"type": "random", "num_trials": 5},
                 "num_subtrials_per_trial": 4,
                 "total_num_events": 20,
                 "max_jobs": 50,
@@ -949,7 +962,7 @@ def test_hashed_seeds_disjoint_across_adjacent_and_named_splits(
             {
                 "split": split_name,
                 "seed": 42,
-                "num_trials": 3,
+                "sampling": {"type": "random", "num_trials": 3},
                 "num_subtrials_per_trial": 2,
                 "total_num_events": 6,
             },
@@ -982,7 +995,7 @@ def test_job_seed_independent_of_num_subtrials_and_collision_safe(
         {
             "split": "train",
             "seed": 99,
-            "num_trials": 2,
+            "sampling": {"type": "random", "num_trials": 2},
             "num_subtrials_per_trial": 2,
             "total_num_events": 8,
         },
@@ -992,7 +1005,7 @@ def test_job_seed_independent_of_num_subtrials_and_collision_safe(
         {
             "split": "train",
             "seed": 99,
-            "num_trials": 2,
+            "sampling": {"type": "random", "num_trials": 2},
             "num_subtrials_per_trial": 4,
             "total_num_events": 8,
         },
@@ -1017,7 +1030,7 @@ def test_job_seed_independent_of_num_subtrials_and_collision_safe(
         {
             "split": "train",
             "seed": 99,
-            "num_trials": 2,
+            "sampling": {"type": "random", "num_trials": 2},
             "num_subtrials_per_trial": 2,
             "total_num_events": 4,
         },

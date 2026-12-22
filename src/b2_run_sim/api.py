@@ -17,7 +17,8 @@ from pydantic import ValidationError
 from .model import (
     Backend,
     Campaign,
-    CCDConfig,
+    CCDSampling,
+    GridSampling,
     JobRecord,
     ParquetCompression,
     RunPaths,
@@ -64,8 +65,9 @@ def derive_job_seed(
     return 1 + (int.from_bytes(digest[:8], "big") % _MAX_JOB_SEED)
 
 
-def _sample_ccd(campaign: Campaign) -> list[dict[str, float]]:
-    cfg = campaign.ccd or CCDConfig()
+def _sample_ccd(
+    campaign: Campaign, cfg: CCDSampling
+) -> list[dict[str, float]]:
     bounds = campaign.parameter_bounds
     active = [n for n, b in bounds.items() if b.left < b.right]
     center = {n: 0.5 * (b.left + b.right) for n, b in bounds.items()}
@@ -92,8 +94,8 @@ def _sample_ccd(campaign: Campaign) -> list[dict[str, float]]:
 
 def sample_parameters(campaign: Campaign) -> list[dict[str, float]]:
     names = list(campaign.parameter_bounds)
-    if campaign.sampling_type == "grid":
-        counts = campaign.parameter_grid_counts or {}
+    if isinstance(campaign.sampling, GridSampling):
+        counts = campaign.sampling.counts
         axes = [
             np.linspace(
                 campaign.parameter_bounds[n].left,
@@ -107,8 +109,8 @@ def sample_parameters(campaign: Campaign) -> list[dict[str, float]]:
         )
         return [dict(zip(names, row.tolist())) for row in stacked]
 
-    if campaign.sampling_type == "ccd":
-        return _sample_ccd(campaign)
+    if isinstance(campaign.sampling, CCDSampling):
+        return _sample_ccd(campaign, campaign.sampling)
 
     if campaign.seed is None:
         raise ValueError("random sampling requires a seed")
@@ -209,7 +211,6 @@ def plan(campaign_path: Path | str) -> dict:
             "recon_steer",
             "template_dec",
             "parameter_bounds",
-            "parameter_grid_counts",
             "decay_template_hash",
             "sim_steer_hash",
             "recon_steer_hash",
@@ -221,6 +222,7 @@ def plan(campaign_path: Path | str) -> dict:
         "issues": issues,
         **base,
         "run_dir": str(campaign.run_dir),
+        "num_trials": campaign.num_trials,
         "jobs_total": campaign.jobs_total,
         "events_per_trial": campaign.events_per_trial,
         "events_per_subtrial": campaign.events_per_subtrial,
@@ -333,6 +335,42 @@ def _actionable_jobs(
     return planned, skipped
 
 
+def _verify_provenance(run_paths: RunPaths, campaign: Campaign) -> Path:
+    """Verify frozen template, steering hashes, and steer_params.json."""
+    template_path = (
+        run_paths.template
+        if run_paths.template.is_file()
+        else campaign.template_dec_path
+    )
+    if (
+        campaign.decay_template_hash is not None
+        and file_sha256(template_path) != campaign.decay_template_hash
+    ):
+        raise RuntimeError(
+            f"Decay template hash mismatch: {template_path}"
+        )
+    for label, spath, shash in (
+        ("sim_steer", campaign.sim_steer_path, campaign.sim_steer_hash),
+        ("recon_steer", campaign.recon_steer_path, campaign.recon_steer_hash),
+    ):
+        if shash is not None and file_sha256(spath) != shash:
+            raise RuntimeError(f"{label} hash mismatch since setup: {spath}")
+    if campaign.sim_params or campaign.recon_params:
+        expected_params = serialize_steer_params(
+            campaign.sim_params, campaign.recon_params
+        )
+        if (
+            not run_paths.steer_params.is_file()
+            or run_paths.steer_params.read_text(encoding="utf-8")
+            != expected_params
+        ):
+            raise RuntimeError(
+                "steer_params.json missing or modified since setup:"
+                f" {run_paths.steer_params}"
+            )
+    return template_path
+
+
 def submit(
     campaign_path: Path | str,
     *,
@@ -367,38 +405,7 @@ def submit(
     run_paths = RunPaths(campaign.run_dir)
     if run_paths.campaign.is_file():
         campaign = Campaign.from_run(run_paths.root)
-
-    template_path = (
-        run_paths.template
-        if run_paths.template.is_file()
-        else campaign.template_dec_path
-    )
-    if (
-        campaign.decay_template_hash is not None
-        and file_sha256(template_path) != campaign.decay_template_hash
-    ):
-        raise RuntimeError(
-            f"Decay template hash mismatch: {template_path}"
-        )
-    for label, spath, shash in (
-        ("sim_steer", campaign.sim_steer_path, campaign.sim_steer_hash),
-        ("recon_steer", campaign.recon_steer_path, campaign.recon_steer_hash),
-    ):
-        if shash is not None and file_sha256(spath) != shash:
-            raise RuntimeError(f"{label} hash mismatch since setup: {spath}")
-    if campaign.sim_params or campaign.recon_params:
-        expected_params = serialize_steer_params(
-            campaign.sim_params, campaign.recon_params
-        )
-        if (
-            not run_paths.steer_params.is_file()
-            or run_paths.steer_params.read_text(encoding="utf-8")
-            != expected_params
-        ):
-            raise RuntimeError(
-                "steer_params.json missing or modified since setup:"
-                f" {run_paths.steer_params}"
-            )
+    template_path = _verify_provenance(run_paths, campaign)
 
     planned, skipped_max_retries = _actionable_jobs(
         run_paths,
@@ -501,38 +508,13 @@ def submit(
     }
 
 
-def retry_failed(
-    campaign_path: Path | str,
-    *,
-    dry_run: bool = True,
-    yes: bool = False,
-    backend: Backend = "lsf",
-    limit: int | None = None,
-    verbose: bool = True,
-) -> dict:
-    return submit(
-        campaign_path,
-        dry_run=dry_run,
-        yes=yes,
-        only_failed=True,
-        backend=backend,
-        limit=limit,
-        verbose=verbose,
-    )
-
-
-def poll(run_dir: Path | str, *, query_lsf: bool = True) -> dict:
-    status = refresh_run(run_dir, query_lsf_queue=query_lsf)
-    return {"ok": True, "status": status.model_dump()}
-
-
-def report(
+def status(
     run_dir: Path | str,
     *,
     log_tail_lines: int = 20,
     query_lsf: bool = True,
 ) -> dict:
-    status = refresh_run(run_dir, query_lsf_queue=query_lsf)
+    run_status = refresh_run(run_dir, query_lsf_queue=query_lsf)
     failed: list[dict] = []
     for trial_dir in RunPaths(Path(run_dir)).trial_dirs():
         trial = Trial.load(trial_dir)
@@ -562,7 +544,11 @@ def report(
                     entry["lsf_log_path"] = str(lsf_log)
                     entry["lsf_log_tail"] = tail_lines(lsf_log, log_tail_lines)
             failed.append(entry)
-    return {"ok": True, "status": status.model_dump(), "failed_jobs": failed}
+    return {
+        "ok": True,
+        "status": run_status.model_dump(),
+        "failed_jobs": failed,
+    }
 
 
 def resolve_run_dir(
@@ -582,8 +568,8 @@ def export(
     out_dir: Path | str | None = None,
     trees: list[str] | None = None,
     columns: list[str] | None = None,
-    float32: bool = True,
-    compression: ParquetCompression = "snappy",
+    float32: bool = False,
+    compression: ParquetCompression = "zstd",
     merge: bool = False,
     allow_incomplete: bool = False,
     overwrite: bool = False,

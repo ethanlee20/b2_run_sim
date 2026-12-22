@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from hashlib import file_digest
 from math import prod
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import (
@@ -26,7 +26,6 @@ from pydantic import (
 
 JOB_STATES = ("ready", "submitted", "running", "failed", "complete")
 JobState = Literal["ready", "submitted", "running", "failed", "complete"]
-SamplingType = Literal["grid", "random", "ccd"]
 Backend = Literal["lsf", "local"]
 PARQUET_COMPRESSIONS = ("snappy", "zstd", "gzip", "none")
 ParquetCompression = Literal["snappy", "zstd", "gzip", "none"]
@@ -205,15 +204,36 @@ class Interval(BaseModel):
         yield self.right
 
 
-class CCDConfig(BaseModel):
+class GridSampling(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["grid"] = "grid"
+    counts: dict[str, PositiveInt]
+
+
+class RandomSampling(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["random"] = "random"
+    num_trials: PositiveInt
+
+
+class CCDSampling(BaseModel):
     """Weights and fraction option for face-centered CCD sampling."""
 
     model_config = ConfigDict(extra="forbid")
 
+    type: Literal["ccd"] = "ccd"
     corner_weight: PositiveInt = 1
     face_weight: PositiveInt = 4
     center_weight: PositiveInt = 8
     half_fraction: bool = False
+
+
+SamplingConfig = Annotated[
+    GridSampling | RandomSampling | CCDSampling,
+    Field(discriminator="type"),
+]
 
 
 class JobRecord(BaseModel):
@@ -330,12 +350,9 @@ class Campaign(BaseModel):
     recon_steer: str
     template_dec: str
     total_num_events: PositiveInt
-    num_trials: PositiveInt
     num_subtrials_per_trial: PositiveInt
     parameter_bounds: dict[str, Interval]
-    sampling_type: SamplingType
-    parameter_grid_counts: dict[str, PositiveInt] | None = None
-    ccd: CCDConfig | None = None
+    sampling: SamplingConfig
     seed: int | None = None
     queue: str = "l"
     keep_sim: bool = False
@@ -363,6 +380,15 @@ class Campaign(BaseModel):
             raise ValueError("queue must be non-empty")
         if not self.parameter_bounds:
             raise ValueError("parameter_bounds must not be empty")
+
+        if isinstance(self.sampling, RandomSampling):
+            if self.seed is None:
+                raise ValueError("random sampling requires a seed")
+        elif isinstance(self.sampling, GridSampling):
+            self._validate_grid(self.sampling)
+        else:
+            self._validate_ccd(self.sampling)
+
         if self.total_num_events % self.jobs_total != 0:
             raise ValueError(
                 f"total_num_events ({self.total_num_events}) must be divisible"
@@ -373,33 +399,13 @@ class Campaign(BaseModel):
                 f"campaign requires {self.jobs_total} jobs,"
                 f" exceeding max_jobs={self.max_jobs}"
             )
-
-        if (
-            self.sampling_type != "grid"
-            and self.parameter_grid_counts is not None
-        ):
-            raise ValueError(
-                "parameter_grid_counts is only valid for grid sampling"
-            )
-        if self.sampling_type != "ccd" and self.ccd is not None:
-            raise ValueError("ccd is only valid for ccd sampling")
-
-        if self.sampling_type == "random":
-            if self.seed is None:
-                raise ValueError("random sampling requires a seed")
-        elif self.sampling_type == "grid":
-            self._validate_grid()
-        else:
-            self._validate_ccd()
         return self
 
-    def _validate_grid(self) -> None:
-        counts = self.parameter_grid_counts
-        if counts is None:
-            raise ValueError("grid sampling requires parameter_grid_counts")
+    def _validate_grid(self, cfg: GridSampling) -> None:
+        counts = cfg.counts
         if set(counts) != set(self.parameter_bounds):
             raise ValueError(
-                "parameter_grid_counts keys must match parameter_bounds"
+                "sampling.counts keys must match parameter_bounds"
             )
         for name, count in counts.items():
             bounds = self.parameter_bounds[name]
@@ -408,16 +414,8 @@ class Campaign(BaseModel):
                     f"grid parameter {name!r} has count 1 but"
                     f" left ({bounds.left}) != right ({bounds.right})"
                 )
-        if prod(counts.values()) != self.num_trials:
-            raise ValueError(
-                "num_trials must equal product of parameter_grid_counts"
-            )
 
-    def _validate_ccd(self) -> None:
-        if self.ccd is None:
-            object.__setattr__(self, "ccd", CCDConfig())
-        cfg = self.ccd
-        assert cfg is not None
+    def _validate_ccd(self, cfg: CCDSampling) -> None:
         active_dim = sum(
             1 for b in self.parameter_bounds.values() if b.left < b.right
         )
@@ -434,19 +432,6 @@ class Campaign(BaseModel):
             raise ValueError(
                 "weighted ccd sampling requires a seed for distinct"
                 " per-trial RNG seeds"
-            )
-        n_corners = (
-            2 ** (active_dim - 1) if cfg.half_fraction else 2**active_dim
-        )
-        expected_trials = (
-            cfg.corner_weight * n_corners
-            + cfg.face_weight * (2 * active_dim)
-            + cfg.center_weight
-        )
-        if self.num_trials != expected_trials:
-            raise ValueError(
-                f"num_trials ({self.num_trials}) must equal"
-                f" CCD trial count ({expected_trials})"
             )
 
     def resolve_path(self, value: str) -> Path:
@@ -475,6 +460,26 @@ class Campaign(BaseModel):
     @property
     def run_dir(self) -> Path:
         return self.parent_dir_path / self.split
+
+    @property
+    def num_trials(self) -> int:
+        if isinstance(self.sampling, RandomSampling):
+            return self.sampling.num_trials
+        if isinstance(self.sampling, GridSampling):
+            return prod(self.sampling.counts.values())
+        active_dim = sum(
+            1 for b in self.parameter_bounds.values() if b.left < b.right
+        )
+        n_corners = (
+            2 ** (active_dim - 1)
+            if self.sampling.half_fraction
+            else 2**active_dim
+        )
+        return (
+            self.sampling.corner_weight * n_corners
+            + self.sampling.face_weight * (2 * active_dim)
+            + self.sampling.center_weight
+        )
 
     @property
     def jobs_total(self) -> int:
@@ -517,13 +522,10 @@ class Campaign(BaseModel):
             include={
                 "split",
                 "total_num_events",
-                "num_trials",
                 "num_subtrials_per_trial",
-                "sampling_type",
+                "sampling",
                 "seed",
                 "parameter_bounds",
-                "parameter_grid_counts",
-                "ccd",
                 "sim_params",
                 "recon_params",
                 "decay_template_hash",

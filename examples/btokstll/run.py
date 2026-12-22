@@ -6,8 +6,7 @@ Prefer the CLI for agent use:
   b2-run-sim setup campaign_train.yaml
   b2-run-sim submit campaign_train.yaml
   b2-run-sim submit campaign_train.yaml --no-dry-run --yes
-  b2-run-sim poll --campaign campaign_train.yaml
-  b2-run-sim report --campaign campaign_train.yaml
+  b2-run-sim status --campaign campaign_train.yaml
   b2-run-sim submit campaign_train.yaml --failed --no-dry-run --yes
 """
 

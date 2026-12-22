@@ -68,17 +68,14 @@ Shell pass-through: `b2-run-sim remote --host b2-ai --wsl -- info` (add `--stdin
 
 ```yaml
 total_num_events: 1000       # divisible by num_trials * num_subtrials_per_trial
-num_trials: 5
 num_subtrials_per_trial: 1
-sampling_type: grid          # "grid", "random", or "ccd"
+sampling:                    # or {type: random, num_trials: 5} / {type: ccd, ...}
+  type: grid
+  counts: {dC_7: 1, dC_9: 5}
 seed: 42                     # required for "random" and weighted "ccd"
 parameter_bounds:
   dC_7: [-0.12, 0.15]
   dC_9: [-2.0, 1.0]
-parameter_grid_counts:       # "grid" only (product == num_trials)
-  dC_7: 1
-  dC_9: 5
-# ccd: {corner_weight: 1, face_weight: 4, center_weight: 8, half_fraction: false}
 # sim_params: {detector_sim: true, lepton: "e", q2_vetoes: [[7.3, 11.0]]}
 # recon_params: {mode: "det", lepton: "e"}
 queue: s                     # optional; must be in allowed_queues

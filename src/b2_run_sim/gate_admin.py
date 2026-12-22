@@ -105,7 +105,7 @@ def _check_permissions(gd: Path) -> dict[str, str]:
 
 
 def _check_disk(cfg: GateConfig) -> dict[str, str]:
-    wd = Path(cfg.work_dir).expanduser().resolve()
+    wd = cfg.work_dir_path
     if not wd.is_dir():
         return _check("disk", "fail", f"work_dir does not exist: {wd}")
     pct = _disk_pct(wd)
@@ -334,36 +334,21 @@ def _check_basf2_env(cfg: GateConfig, *, check_b2: bool = True) -> dict[str, str
         )
     if not check_b2:
         return _check("basf2_env", "skip", "skipped (--no-check-b2)")
-    if cfg.setup_script:
-        if not Path(cfg.setup_script).is_file():
-            return _check(
-                "basf2_env", "fail", f"setup_script not found: {cfg.setup_script}"
-            )
-        bash_args = [
-            "-c",
-            'source "$1" </dev/null >/dev/null 2>&1; command -v basf2 || true',
-            "_",
-            cfg.setup_script,
-        ]
-        label = cfg.setup_script
-    elif cfg.b2_release:
-        if not cfg.b2_tools or not Path(cfg.b2_tools).is_file():
-            return _check(
-                "basf2_env", "fail", f"b2setup not found: {cfg.b2_tools}"
-            )
-        bash_args = [
-            "-c",
-            'source "$1" "$2" </dev/null >/dev/null 2>&1; '
-            "command -v basf2 || true",
-            "_",
-            cfg.b2_tools,
-            cfg.b2_release,
-        ]
-        label = cfg.b2_release
-    else:
+    if not cfg.b2_release:
+        return _check("basf2_env", "skip", "no b2_release configured")
+    if not cfg.b2_tools or not Path(cfg.b2_tools).is_file():
         return _check(
-            "basf2_env", "skip", "no b2_release or setup_script configured"
+            "basf2_env", "fail", f"b2setup not found: {cfg.b2_tools}"
         )
+    bash_args = [
+        "-c",
+        'source "$1" "$2" </dev/null >/dev/null 2>&1; '
+        "command -v basf2 || true",
+        "_",
+        cfg.b2_tools,
+        cfg.b2_release,
+    ]
+    label = cfg.b2_release
 
     try:
         proc = _run_bash(bash_args, timeout=90)
@@ -447,7 +432,7 @@ def _check_authorized_keys(
 def verify_gate_core(gate_dir: Path | str) -> list[dict[str, str]]:
     """Fast self-checks run automatically by ``gate_init(..., verify=True)``."""
     cfg = GateConfig.load(gate_dir)
-    dispatch_sh = Path(cfg.gate_dir).expanduser().resolve() / "dispatch.sh"
+    dispatch_sh = cfg.gate_dir_path / "dispatch.sh"
     checks = [
         _check_dispatch_allow(dispatch_sh),
         _check_dispatch_deny(dispatch_sh),
@@ -483,7 +468,7 @@ def gate_doctor(
     checks.append(
         _check("config", "pass", f"gate.yaml loaded (work_dir={cfg.work_dir})")
     )
-    dispatch_sh = Path(cfg.gate_dir).expanduser().resolve() / "dispatch.sh"
+    dispatch_sh = cfg.gate_dir_path / "dispatch.sh"
     ak_path = Path(authorized_keys) if authorized_keys is not None else None
     checks.extend(
         [
@@ -558,10 +543,7 @@ def gate_ssh_config(
     else:
         gd = Path(gate_dir).expanduser().resolve()
         if (gd / "gate.yaml").is_file():
-            cfg = GateConfig.load(gd)
-            disp = str(
-                Path(cfg.gate_dir).expanduser().resolve() / "dispatch.sh"
-            )
+            disp = str(GateConfig.load(gd).gate_dir_path / "dispatch.sh")
         else:
             disp = "/path/to/b2_ai_gate/dispatch.sh"
 
@@ -749,7 +731,7 @@ def gate_update_profile(
         raise ValueError(
             "Provide at least one of sim, recon, params_schema, or description"
         )
-    gd = Path(GateConfig.load(gate_dir).gate_dir).expanduser().resolve()
+    gd = GateConfig.load(gate_dir).gate_dir_path
     pname = _name(name, "profile")
     sim_cur, rec_cur = _profile_files(gd, pname)
     pp = ProfilePaths(_safe(gd / "profiles", pname))

@@ -62,13 +62,10 @@ DEC_BAD_CHARS_RE = re.compile(r"[~$\\/]|\.\.")
 ALLOWED_YAML_KEYS = frozenset(
     {
         "total_num_events",
-        "num_trials",
         "num_subtrials_per_trial",
-        "sampling_type",
+        "sampling",
         "seed",
         "parameter_bounds",
-        "parameter_grid_counts",
-        "ccd",
         "sim_params",
         "recon_params",
         "queue",
@@ -147,7 +144,6 @@ class GateConfig(BaseModel):
 
     gate_dir: str
     work_dir: str
-    setup_script: str | None = None
     b2_release: str | None = None
     b2_tools: str | None = None
     lsf_profile: str | None = None
@@ -160,10 +156,18 @@ class GateConfig(BaseModel):
     max_retries: int = Field(default=2, ge=0)
     allowed_queues: list[str] = Field(default_factory=lambda: ["s", "l"])
 
+    @property
+    def gate_dir_path(self) -> Path:
+        return Path(self.gate_dir).expanduser().resolve()
+
+    @property
+    def work_dir_path(self) -> Path:
+        return Path(self.work_dir).expanduser().resolve()
+
     @model_validator(mode="after")
     def _check_config(self) -> GateConfig:
-        gd = Path(self.gate_dir).expanduser().resolve()
-        wd = Path(self.work_dir).expanduser().resolve()
+        gd = self.gate_dir_path
+        wd = self.work_dir_path
         for protected in (gd, (Path.home() / ".ssh").resolve()):
             if (
                 wd == protected
@@ -171,8 +175,6 @@ class GateConfig(BaseModel):
                 or protected.is_relative_to(wd)
             ):
                 raise ValueError(f"work_dir ({wd}) must not overlap {protected}")
-        if self.setup_script and self.b2_release:
-            raise ValueError("Specify at most one of setup_script or b2_release")
         if self.b2_release and not RELEASE_RE.match(self.b2_release):
             raise ValueError(f"Invalid b2_release: {self.b2_release!r}")
         if self.b2_tools and not self.b2_release:
@@ -285,8 +287,7 @@ def _profile_summary(gate_dir: Path, name: str) -> dict[str, Any]:
 def _verify_campaign(
     cfg: GateConfig, yaml_path: Path, camp_name: str, split: str
 ) -> Campaign:
-    gd = Path(cfg.gate_dir).expanduser().resolve()
-    wd = Path(cfg.work_dir).expanduser().resolve()
+    gd, wd = cfg.gate_dir_path, cfg.work_dir_path
     camp = Campaign.load(yaml_path)
     root = _safe(wd, camp_name)
     if camp.split != split or camp.run_dir != (root / "data" / split):
@@ -393,7 +394,6 @@ def _render_dispatch(
     python_exe: str,
     gate_dir: Path,
     lsf_profile: str | None,
-    setup_script: str | None,
     b2_release: str | None,
     b2_tools: str | None,
 ) -> str:
@@ -402,7 +402,6 @@ def _render_dispatch(
         [
             "#!/usr/bin/env bash",
             f"LSF_PROFILE={q(lsf_profile) if lsf_profile else ''}",
-            f"B2_SETUP={q(setup_script) if setup_script else ''}",
             f"B2_RELEASE={q(b2_release) if b2_release else ''}",
             f"B2_TOOLS={q(b2_tools) if b2_tools else ''}",
             'CMD="${SSH_ORIGINAL_COMMAND:-}"',
@@ -414,11 +413,8 @@ def _render_dispatch(
             "}",
             "",
             "load_b2() {",
-            '  if [ -n "$B2_SETUP" ] && [ -f "$B2_SETUP" ]; then',
-            '    source "$B2_SETUP" </dev/null >/dev/null 2>&1',
-            '  elif [ -n "$B2_RELEASE" ] && [ -f "$B2_TOOLS" ]; then',
-            '    source "$B2_TOOLS" "$B2_RELEASE" </dev/null >/dev/null 2>&1',
-            "  fi",
+            '  [ -n "$B2_RELEASE" ] && [ -f "$B2_TOOLS" ]'
+            ' && source "$B2_TOOLS" "$B2_RELEASE" </dev/null >/dev/null 2>&1',
             "}",
             "",
             'case "$CMD" in',
@@ -451,7 +447,6 @@ def gate_init(
     *,
     gate_dir: Path | str = DEFAULT_GATE_DIR,
     work_dir: Path | str = DEFAULT_WORK_DIR,
-    setup_script: Path | str | None = None,
     b2_release: str | None = None,
     b2_tools: Path | str | None = None,
     lsf_profile: Path | str | None = None,
@@ -473,9 +468,6 @@ def gate_init(
     if (gd / "gate.yaml").exists() and not overwrite:
         raise FileExistsError(f"Gate already exists: {gd / 'gate.yaml'}")
 
-    setup_s = (
-        str(Path(setup_script).expanduser().resolve()) if setup_script else None
-    )
     b2_tools_s = (
         str(
             Path(
@@ -501,7 +493,6 @@ def gate_init(
     cfg = GateConfig(
         gate_dir=str(gd),
         work_dir=str(wd),
-        setup_script=setup_s,
         b2_release=b2_release,
         b2_tools=b2_tools_s,
         lsf_profile=lsf_s,
@@ -515,7 +506,6 @@ def gate_init(
         allowed_queues=allowed_queues or ["s", "l"],
     )
     for label, pstr in (
-        ("setup_script", cfg.setup_script),
         ("b2setup", cfg.b2_tools),
         ("lsf_profile", cfg.lsf_profile),
     ):
@@ -535,7 +525,6 @@ def gate_init(
             python_exe=py,
             gate_dir=gd,
             lsf_profile=lsf_s,
-            setup_script=setup_s,
             b2_release=b2_release,
             b2_tools=b2_tools_s,
         ),
@@ -557,7 +546,6 @@ def gate_init(
         "dispatch_script": str(dispatch),
         "lsf_profile": lsf_s,
         "b2_release": b2_release,
-        "setup_script": setup_s,
         "verification": verification,
         "authorized_keys_prefix": authorized_keys_prefix(dispatch),
     }
@@ -574,7 +562,7 @@ def gate_add_profile(
     overwrite: bool = False,
 ) -> dict[str, Any]:
     """Install a human-reviewed steering pair read-only under ``profiles/``."""
-    gd = Path(GateConfig.load(gate_dir).gate_dir).expanduser().resolve()
+    gd = GateConfig.load(gate_dir).gate_dir_path
     pp = ProfilePaths(_safe(gd / "profiles", _name(name, "profile")))
     if pp.root.exists() and not overwrite:
         raise FileExistsError(f"Profile {name!r} already exists")
@@ -673,20 +661,13 @@ def _verb_show_profile(ctx: _VerbCtx, args: list[str]) -> dict[str, Any]:
     _require_args("show-profile", args, 1)
     pname = _name(args[0], "profile")
     sim_p, rec_p = _profile_files(ctx.gd, pname)
-    schema_p, schema = _profile_schema(sim_p.parent)
-    out: dict[str, Any] = {
+    return {
         "ok": True,
         "profile": pname,
-        "description": _profile_description(sim_p.parent),
-        "sim_sha256": file_sha256(sim_p),
-        "recon_sha256": file_sha256(rec_p),
-        "params_schema": None if schema is None else schema.to_public_dict(),
+        **_profile_summary(ctx.gd, pname),
         "steer_sim": sim_p.read_text("utf-8"),
         "steer_recon": rec_p.read_text("utf-8"),
     }
-    if schema_p is not None:
-        out["params_schema_sha256"] = file_sha256(schema_p)
-    return out
 
 
 def _verb_put_dec(ctx: _VerbCtx, args: list[str]) -> dict[str, Any]:
@@ -864,7 +845,7 @@ def _verb_status(ctx: _VerbCtx, args: list[str]) -> dict[str, Any]:
     if len(args) == 3 and args[2] != "--no-bjobs":
         raise ValueError(f"Unknown flag: {args[2]!r}")
     rdir = _safe(ctx.wd, _name(args[0]), "data", _name(args[1]))
-    res = api.report(rdir, log_tail_lines=20, query_lsf=(len(args) == 2))
+    res = api.status(rdir, log_tail_lines=20, query_lsf=(len(args) == 2))
     res["disk_used_pct"] = _disk_pct(ctx.wd)
     return res
 
@@ -965,8 +946,8 @@ def _run_verb(
         raise ValueError(f"Unknown verb or arguments: {verb!r}")
     ctx = _VerbCtx(
         cfg=cfg,
-        gd=Path(cfg.gate_dir).expanduser().resolve(),
-        wd=Path(cfg.work_dir).expanduser().resolve(),
+        gd=cfg.gate_dir_path,
+        wd=cfg.work_dir_path,
         in_s=in_s,
         out_s=out_s,
         backend=backend,
@@ -989,7 +970,7 @@ def gate_dispatch(
 ) -> tuple[int, dict[str, Any] | None]:
     """Execute one forced SSH command and append an audit log line."""
     cfg = GateConfig.load(gate_dir)
-    log = Path(cfg.gate_dir).expanduser().resolve() / "audit.log"
+    log = cfg.gate_dir_path / "audit.log"
     raw = (
         os.environ.get("SSH_ORIGINAL_COMMAND", "")
         if raw_command is None

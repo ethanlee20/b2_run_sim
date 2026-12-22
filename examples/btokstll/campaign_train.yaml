@@ -8,14 +8,14 @@ keep_sim: false
 seed: 42
 max_jobs: 500
 total_num_events: 1000
-num_trials: 5
 num_subtrials_per_trial: 1
-sampling_type: grid
+sampling:
+  type: grid
+  counts:
+    dC_7: 1
+    dC_9: 5
+    dC_10: 1
 parameter_bounds:
   dC_7: [0, 0]
   dC_9: [-2, 1]
   dC_10: [0, 0]
-parameter_grid_counts:
-  dC_7: 1
-  dC_9: 5
-  dC_10: 1

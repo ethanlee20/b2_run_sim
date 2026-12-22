@@ -201,9 +201,8 @@ def test_gate_parameterized_profile_end_to_end_and_compact_submit(
 
     base_camp = {
         "total_num_events": 4,
-        "num_trials": 2,
         "num_subtrials_per_trial": 2,
-        "sampling_type": "random",
+        "sampling": {"type": "random", "num_trials": 2},
         "seed": 11,
         "parameter_bounds": {"a": [-1.0, 1.0], "b": [-1.0, 1.0]},
     }
@@ -403,9 +402,8 @@ def test_gate_client_retries_errors_and_end_to_end_mock(tmp_path: Path):
         "p1",
         {
             "total_num_events": 2,
-            "num_trials": 1,
             "num_subtrials_per_trial": 2,
-            "sampling_type": "random",
+            "sampling": {"type": "random", "num_trials": 1},
             "seed": 7,
             "parameter_bounds": {"a": [-1.0, 1.0], "b": [-1.0, 1.0]},
         },

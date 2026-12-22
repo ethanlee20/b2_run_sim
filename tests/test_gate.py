@@ -31,9 +31,10 @@ End
 
 SAMPLE_YAML = """\
 total_num_events: 20
-num_trials: 2
 num_subtrials_per_trial: 2
-sampling_type: random
+sampling:
+  type: random
+  num_trials: 2
 seed: 42
 queue: s
 parameter_bounds:
@@ -132,7 +133,11 @@ def test_guardrails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     for override in (
         {"queue": "l"},
         {"total_num_events": 400},
-        {"num_trials": 3, "num_subtrials_per_trial": 2, "total_num_events": 60},
+        {
+            "sampling": {"type": "random", "num_trials": 3},
+            "num_subtrials_per_trial": 2,
+            "total_num_events": 60,
+        },
     ):
         body = yaml.safe_dump({**yaml.safe_load(SAMPLE_YAML), **override})
         assert _disp(gd, "put-campaign c1 train det_mu", body)[0] == 1
@@ -271,19 +276,10 @@ def test_init_env_options_and_validation(
     gd, wd = tmp_path / "gate", tmp_path / "work"
     b2_tools = tmp_path / "b2setup"
     lsf_prof = tmp_path / "profile.lsf"
-    setup_sh = tmp_path / "setup.bash"
-    for p in (b2_tools, lsf_prof, setup_sh):
+    for p in (b2_tools, lsf_prof):
         p.write_text("# stub\n", encoding="utf-8")
 
-    # Reject conflicting / invalid options
-    with pytest.raises(ValueError, match="at most one"):
-        gate_init(
-            gate_dir=gd,
-            work_dir=wd,
-            setup_script=setup_sh,
-            b2_release="release-11-00-01",
-            b2_tools=b2_tools,
-        )
+    # Reject invalid options
     with pytest.raises(ValueError, match="requires b2_release"):
         gate_init(gate_dir=gd, work_dir=wd, b2_tools=b2_tools)
     for bad_rel in ("rel;id", "bad release", "../rel"):
@@ -321,7 +317,6 @@ def test_init_env_options_and_validation(
     assert res["ok"]
     assert res["lsf_profile"] == str(lsf_prof)
     assert res["b2_release"] == "release-11-00-01"
-    assert res["setup_script"] is None
     assert "no-user-rc" in res["authorized_keys_prefix"]
 
     cfg = GateConfig.load(gd)
@@ -338,14 +333,13 @@ def test_init_env_options_and_validation(
     )
     assert res2["lsf_profile"] is None
 
-    # Legacy gate.yaml without the new optional fields still loads cleanly
-    legacy = {
+    # Minimal gate.yaml without optional fields still loads cleanly
+    minimal = {
         "gate_dir": str(gd),
         "work_dir": str(wd),
-        "setup_script": None,
         "max_jobs_per_split": 100,
     }
-    (gd / "gate.yaml").write_text(yaml.safe_dump(legacy), encoding="utf-8")
+    (gd / "gate.yaml").write_text(yaml.safe_dump(minimal), encoding="utf-8")
     loaded = GateConfig.load(gd)
     assert loaded.b2_release is None and loaded.lsf_profile is None
 
@@ -364,10 +358,8 @@ def test_dispatch_sh_three_tier_env_loading(
     trace = tmp_path / "trace.log"
     lsf_prof = tmp_path / "profile.lsf"
     b2_tools = tmp_path / "b2setup"
-    custom_setup = tmp_path / "setup.bash"
     lsf_prof.write_text(f'echo "lsf" >> "{trace}"\n', encoding="utf-8")
     b2_tools.write_text(f'echo "b2:$1" >> "{trace}"\n', encoding="utf-8")
-    custom_setup.write_text(f'echo "custom" >> "{trace}"\n', encoding="utf-8")
 
     gd, wd = tmp_path / "gate", tmp_path / "work"
     gate_init(
@@ -426,18 +418,6 @@ def test_dispatch_sh_three_tier_env_loading(
             "b2:release-11-00-01",
         ], f"Unexpected env load for {cmd!r}"
 
-    # Custom --setup-script works identically on Tier 2 vs Tier 3
-    gate_init(
-        gate_dir=gd,
-        work_dir=wd,
-        setup_script=custom_setup,
-        lsf_profile=lsf_prof,
-        overwrite=True,
-        verify=False,
-    )
-    assert run_cmd("status c1 s") == ["lsf"]
-    assert run_cmd("submit c1 s") == ["lsf", "custom"]
-
 
 def test_enriched_info_and_show_profile(tmp_path: Path):
     b2_tools = tmp_path / "b2setup"
@@ -472,7 +452,7 @@ def test_enriched_info_and_show_profile(tmp_path: Path):
         "max_retries": 1,
     }
     # Raw server paths stay hidden from AI info output
-    for hidden in ("gate_dir", "work_dir", "setup_script", "lsf_profile"):
+    for hidden in ("gate_dir", "work_dir", "b2_tools", "lsf_profile"):
         assert hidden not in info
 
     # Extra args on info are rejected
