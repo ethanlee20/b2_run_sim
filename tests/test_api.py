@@ -23,11 +23,10 @@ from b2_run_sim import (
     setup,
     status,
     submit,
-    validate,
 )
 from b2_run_sim.cli import app
-from b2_run_sim.model import format_decay
-from b2_run_sim.runner import refresh_run, write_wrapper
+from b2_run_sim.model import render_decay_text
+from b2_run_sim.runner import refresh_run_status, write_wrapper
 
 
 def write_campaign(root: Path, overrides: dict | None = None) -> Path:
@@ -67,10 +66,9 @@ def install_fake_basf2(bin_dir: Path, body: str) -> None:
     exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def test_validate_plan_setup_submit_dry_run(tmp_path: Path):
+def test_plan_setup_submit_dry_run(tmp_path: Path):
     campaign = write_campaign(tmp_path)
 
-    assert validate(campaign)["ok"]
     planned = plan(campaign)
     assert planned["ok"]
     assert planned["jobs_total"] == 4
@@ -128,7 +126,6 @@ def test_grid_sampling_and_examples_validate(tmp_path: Path):
 
     examples = Path(__file__).resolve().parents[1] / "examples" / "btokstll"
     for name in ("campaign_train.yaml", "campaign_val.yaml"):
-        assert validate(examples / name)["ok"]
         assert plan(examples / name)["ok"]
 
 
@@ -150,7 +147,6 @@ def test_validation_rejects_bad_configs(tmp_path: Path, overrides: dict):
     with pytest.raises(ValueError):
         Interval(left=2.0, right=1.0)
     campaign = write_campaign(tmp_path, overrides)
-    assert not validate(campaign)["ok"]
     assert not plan(campaign)["ok"]
 
 
@@ -167,15 +163,15 @@ def test_exist_ok_detects_provenance_drift(tmp_path: Path):
         setup(campaign, exist_ok=True)
 
 
-def test_format_decay_handles_literal_braces_and_errors():
+def test_render_decay_text_handles_literal_braces_and_errors():
     text = "# note {1}\nDecay X {a} {b};\n"
-    assert format_decay(text, {"a": 0.5, "b": 1.25}) == (
+    assert render_decay_text(text, {"a": 0.5, "b": 1.25}) == (
         "# note {1}\nDecay X 0.5 1.25;\n"
     )
     with pytest.raises(ValueError):
-        format_decay(text, {"a": 0.5})
+        render_decay_text(text, {"a": 0.5})
     with pytest.raises(ValueError):
-        format_decay(text, {"a": 0.5, "b": 1.0, "c": 2.0})
+        render_decay_text(text, {"a": 0.5, "b": 1.0, "c": 2.0})
 
 
 def test_job_ledger_state_machine_and_lsf_polling(
@@ -195,14 +191,14 @@ def test_job_ledger_state_machine_and_lsf_polling(
     p0.recon(0).write_bytes(b"partial")
     p0.started(0).write_text("2026-12-08T00:00:00Z\n", encoding="utf-8")
 
-    status = refresh_run(run_dir, query_lsf_queue=False)
+    run_status = refresh_run_status(run_dir, query_lsf_queue=False)
     assert Trial.load(t0_dir).jobs[0].state == "running"
     assert Trial.load(t0_dir).jobs[1].state == "submitted"
-    assert status.jobs.complete == 0
+    assert run_status.jobs.complete == 0
 
     # Exit 0 without recon output -> failed
     p0.exit_code(1).write_text("0\n", encoding="utf-8")
-    refresh_run(run_dir, query_lsf_queue=False)
+    refresh_run_status(run_dir, query_lsf_queue=False)
     assert Trial.load(t0_dir).jobs[1].state == "failed"
 
     # Mocked bjobs (-a -o "jobid stat" -noheader -u <user>):
@@ -220,7 +216,7 @@ def test_job_ledger_state_machine_and_lsf_polling(
         return fake_bjobs
 
     monkeypatch.setattr("b2_run_sim.runner.run", _fake_run)
-    refresh_run(run_dir, query_lsf_queue=True)
+    refresh_run_status(run_dir, query_lsf_queue=True)
     assert seen_cmd and "-u" in seen_cmd[0] and "all" not in seen_cmd[0]
     assert "-o" in seen_cmd[0] and "jobid stat" in seen_cmd[0]
     assert Trial.load(t0_dir).jobs[0].state == "running"
@@ -230,11 +226,11 @@ def test_job_ledger_state_machine_and_lsf_polling(
     # Proper completion & non-zero failure
     p0.exit_code(0).write_text("0\n", encoding="utf-8")
     p1.exit_code(0).write_text("7\n", encoding="utf-8")
-    status = refresh_run(run_dir, query_lsf_queue=False)
+    run_status = refresh_run_status(run_dir, query_lsf_queue=False)
     assert Trial.load(t0_dir).jobs[0].state == "complete"
     assert Trial.load(t1_dir).jobs[0].state == "failed"
-    assert status.jobs.complete == 1
-    assert status.jobs.failed == 3
+    assert run_status.jobs.complete == 1
+    assert run_status.jobs.failed == 3
 
 
 def test_wrapper_script_quoting_and_env_vars(tmp_path: Path):
@@ -365,7 +361,7 @@ def test_lsf_submit_limit_and_retry_counter_without_failed_flag(
     assert res["status"]["jobs"]["ready"] == 3
 
     TrialPaths(run_dir / "0").exit_code(0).write_text("2\n", encoding="utf-8")
-    refresh_run(run_dir, query_lsf_queue=False)
+    refresh_run_status(run_dir, query_lsf_queue=False)
     assert Trial.load(run_dir / "0").jobs[0].state == "failed"
 
     submit(
@@ -401,7 +397,7 @@ def test_cli_outputs_pure_json_even_when_verbose_or_failing(tmp_path: Path):
 
     bad_yaml = tmp_path / "bad.yaml"
     bad_yaml.write_text("split: [unclosed\n", encoding="utf-8")
-    res = runner.invoke(app, ["validate", str(bad_yaml)])
+    res = runner.invoke(app, ["plan", str(bad_yaml)])
     assert res.exit_code == 1
     assert not json.loads(res.stdout)["ok"]
 
@@ -733,9 +729,8 @@ def test_ccd_sampling_weights_fixed_params_and_rank(tmp_path: Path):
     }
     active = ["dC_7", "dC_9", "dC_10", "dC_7p", "dC_9p", "dC_10p"]
 
-    # Default CCD sampling uses (1, 4, 8, half_fraction=False) -> 120 trials
+    # Default CCD sampling uses (1, 4, 8) -> 120 trials in 6D
     c_path = _write_ccd_campaign(tmp_path / "full", bounds)
-    assert validate(c_path)["ok"]
     planned = plan(c_path)
     assert planned["ok"]
     assert planned["num_trials"] == 120
@@ -775,35 +770,11 @@ def test_ccd_sampling_weights_fixed_params_and_rank(tmp_path: Path):
                 "corner_weight": 1,
                 "face_weight": 2,
                 "center_weight": 12,
-                "half_fraction": False,
             },
         },
     )
     with pytest.raises(FileExistsError):
         setup(drifted, exist_ok=True)
-
-    # Half-fraction 6D CCD: 32*1 + 12*2 + 4 = 60 trials, 45 unique, full rank 28
-    hf_path = _write_ccd_campaign(
-        tmp_path / "half",
-        bounds,
-        {
-            "total_num_events": 120,
-            "sampling": {
-                "type": "ccd",
-                "corner_weight": 1,
-                "face_weight": 2,
-                "center_weight": 4,
-                "half_fraction": True,
-            },
-        },
-    )
-    assert validate(hf_path)["ok"]
-    hf_dir = Path(setup(hf_path)["run_dir"])
-    hf_rows = [Trial.load(hf_dir / str(i)).parameter_values for i in range(60)]
-    hf_counts = Counter(tuple(r[k] for k in active) for r in hf_rows)
-    assert len(hf_counts) == 45
-    assert Counter(hf_counts.values()) == {1: 32, 2: 12, 4: 1}
-    assert _quadratic_rank(hf_rows, bounds, active) == 28
 
 
 @pytest.mark.parametrize(
@@ -844,20 +815,6 @@ def test_ccd_sampling_weights_fixed_params_and_rank(tmp_path: Path):
             {"a": [0, 1], "b": [0, 0]},
             {"total_num_events": 20},
         ),
-        # half_fraction requires d >= 5
-        (
-            {"a": [0, 1], "b": [0, 1], "c": [0, 1], "d": [0, 1]},
-            {
-                "total_num_events": 96,
-                "sampling": {
-                    "type": "ccd",
-                    "corner_weight": 1,
-                    "face_weight": 4,
-                    "center_weight": 8,
-                    "half_fraction": True,
-                },
-            },
-        ),
         # Weighted CCD requires seed
         (
             {"a": [0, 1], "b": [0, 1]},
@@ -869,7 +826,6 @@ def test_ccd_validation_rejects_invalid_configs(
     tmp_path: Path, bounds: dict[str, list[float]], overrides: dict
 ):
     campaign = _write_ccd_campaign(tmp_path, bounds, overrides)
-    assert not validate(campaign)["ok"]
     assert not plan(campaign)["ok"]
 
 
@@ -887,11 +843,10 @@ def test_unweighted_ccd_allows_no_seed(tmp_path: Path):
                 "corner_weight": 1,
                 "face_weight": 1,
                 "center_weight": 1,
-                "half_fraction": False,
             },
         },
     )
-    assert validate(campaign)["ok"]
+    assert plan(campaign)["ok"]
     run_dir = Path(setup(campaign)["run_dir"])
     assert len(list(run_dir.glob("[0-9]*"))) == 9
 
@@ -1014,14 +969,18 @@ def test_job_seed_independent_of_num_subtrials_and_collision_safe(
     r4 = Path(setup(c4)["run_dir"])
     assert Trial.load(r2 / "1").jobs[0].seed == Trial.load(r4 / "1").jobs[0].seed
 
-    # Collision safeguard rehashes via collision_nonce if a duplicate occurs
+    # Collision safeguard rehashes via collision_attempt if a duplicate occurs
     orig = derive_job_seed
 
-    def colliding(seed, split, trial_num, subtrial, *, collision_nonce=0):
-        if collision_nonce == 0:
+    def colliding(seed, split, trial_num, subtrial, *, collision_attempt=0):
+        if collision_attempt == 0:
             return 12345
         return orig(
-            seed, split, trial_num, subtrial, collision_nonce=collision_nonce
+            seed,
+            split,
+            trial_num,
+            subtrial,
+            collision_attempt=collision_attempt,
         )
 
     monkeypatch.setattr("b2_run_sim.api.derive_job_seed", colliding)
@@ -1043,4 +1002,4 @@ def test_job_seed_independent_of_num_subtrials_and_collision_safe(
     ]
     assert len(set(seeds)) == 4
     assert seeds[0] == 12345
-    assert seeds[1] == orig(99, "train", 0, 1, collision_nonce=1)
+    assert seeds[1] == orig(99, "train", 0, 1, collision_attempt=1)

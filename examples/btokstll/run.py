@@ -1,7 +1,6 @@
 """Example: drive campaigns through the public API.
 
 Prefer the CLI for agent use:
-  b2-run-sim validate campaign_train.yaml
   b2-run-sim plan campaign_train.yaml
   b2-run-sim setup campaign_train.yaml
   b2-run-sim submit campaign_train.yaml
@@ -10,11 +9,10 @@ Prefer the CLI for agent use:
   b2-run-sim submit campaign_train.yaml --failed --no-dry-run --yes
 """
 
-from b2_run_sim import plan, setup, submit, validate
+from b2_run_sim import plan, setup, submit
 
 for name in ("campaign_train.yaml", "campaign_val.yaml"):
     print(f"== {name} ==")
-    print(validate(name))
     print(plan(name))
     print(setup(name, exist_ok=True))
     result = submit(name, dry_run=True, verbose=False)

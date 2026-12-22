@@ -5,11 +5,9 @@ from .api import (
     derive_param_seed,
     export,
     plan,
-    resolve_run_dir,
     setup,
     status,
     submit,
-    validate,
 )
 from .client import GateClient, GateError
 from .gate import (
@@ -59,13 +57,11 @@ __all__ = [
     "TrialPaths",
     "derive_job_seed",
     "derive_param_seed",
-    "validate",
     "plan",
     "setup",
     "submit",
     "status",
     "export",
-    "resolve_run_dir",
     "gate_init",
     "gate_add_profile",
     "gate_update_profile",

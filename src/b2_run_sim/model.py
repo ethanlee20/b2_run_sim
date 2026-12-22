@@ -99,7 +99,8 @@ def decay_template_parameters(text: str) -> set[str]:
     return set(PARAM_PATTERN.findall(text))
 
 
-def format_decay(template: str, params: dict[str, float]) -> str:
+def render_decay_text(template: str, params: dict[str, float]) -> str:
+    """Substitute ``{name}`` placeholders in a decay template, returning text."""
     expected = decay_template_parameters(template)
     extra = set(params) - expected
     missing = expected - set(params)
@@ -177,6 +178,16 @@ class RunPaths:
         ]
         return sorted(dirs, key=lambda p: int(p.name))
 
+    def iter_jobs(self) -> Iterator[tuple[TrialPaths, Trial, JobRecord]]:
+        """Yield ``(trial_paths, trial, job)`` across all trial directories."""
+        for trial_dir in self.trial_dirs():
+            trial_paths = TrialPaths(trial_dir)
+            if not trial_paths.metadata.is_file():
+                continue
+            trial = Trial.load(trial_dir)
+            for job in trial.jobs:
+                yield trial_paths, trial, job
+
 
 class Interval(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -219,7 +230,7 @@ class RandomSampling(BaseModel):
 
 
 class CCDSampling(BaseModel):
-    """Weights and fraction option for face-centered CCD sampling."""
+    """Weights for face-centered CCD sampling."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -227,7 +238,6 @@ class CCDSampling(BaseModel):
     corner_weight: PositiveInt = 1
     face_weight: PositiveInt = 4
     center_weight: PositiveInt = 8
-    half_fraction: bool = False
 
 
 SamplingConfig = Annotated[
@@ -423,10 +433,6 @@ class Campaign(BaseModel):
             raise ValueError(
                 "ccd sampling requires at least 2 varying parameters"
             )
-        if cfg.half_fraction and active_dim < 5:
-            raise ValueError(
-                "ccd half_fraction requires at least 5 varying parameters"
-            )
         max_w = max(cfg.corner_weight, cfg.face_weight, cfg.center_weight)
         if self.seed is None and max_w > 1:
             raise ValueError(
@@ -458,6 +464,10 @@ class Campaign(BaseModel):
         return self.resolve_path(self.template_dec)
 
     @property
+    def has_steer_params(self) -> bool:
+        return bool(self.sim_params or self.recon_params)
+
+    @property
     def run_dir(self) -> Path:
         return self.parent_dir_path / self.split
 
@@ -470,13 +480,8 @@ class Campaign(BaseModel):
         active_dim = sum(
             1 for b in self.parameter_bounds.values() if b.left < b.right
         )
-        n_corners = (
-            2 ** (active_dim - 1)
-            if self.sampling.half_fraction
-            else 2**active_dim
-        )
         return (
-            self.sampling.corner_weight * n_corners
+            self.sampling.corner_weight * (2**active_dim)
             + self.sampling.face_weight * (2 * active_dim)
             + self.sampling.center_weight
         )

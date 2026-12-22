@@ -52,7 +52,7 @@ def write_wrapper(
     exports: list[str] = []
     if job.seed is not None:
         exports.append(f"export B2_RUN_SIM_SEED={q(str(job.seed))}")
-    if campaign.sim_params or campaign.recon_params:
+    if campaign.has_steer_params:
         params_file = RunPaths(paths.root.parent).steer_params
         exports.append(f"export B2_RUN_SIM_PARAMS_JSON={q(str(params_file))}")
     keep_line = "true" if campaign.keep_sim else 'rm -f "$SIM_OUT"'
@@ -262,17 +262,17 @@ def active_job_ids(run_dir: Path | str) -> list[str]:
     rdir = Path(run_dir)
     if not rdir.is_dir():
         return []
-    jids: set[str] = set()
-    for tdir in RunPaths(rdir).trial_dirs():
-        if TrialPaths(tdir).metadata.is_file():
-            for job in Trial.load(tdir).jobs:
-                jid = job.job_id or ""
-                if job.state in ("submitted", "running") and jid.isdigit():
-                    jids.add(jid)
+    jids = {
+        job.job_id
+        for _, _, job in RunPaths(rdir).iter_jobs()
+        if job.state in ("submitted", "running")
+        and job.job_id
+        and job.job_id.isdigit()
+    }
     return sorted(jids)
 
 
-def refresh_run(
+def refresh_run_status(
     run_dir: Path | str,
     *,
     query_lsf_queue: bool = True,

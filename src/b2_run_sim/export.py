@@ -11,10 +11,9 @@ from .model import (
     ParquetCompression,
     RunPaths,
     Trial,
-    TrialPaths,
     atomic_target,
 )
-from .runner import refresh_run
+from .runner import refresh_run_status
 
 SKIP_TREES = frozenset({"persistent"})
 
@@ -260,7 +259,7 @@ def export_run(
 
     ak, np, pa, pq, uproot = _require_parquet_deps()
     run_paths = RunPaths(Path(run_dir))
-    status = refresh_run(run_paths.root, query_lsf_queue=query_lsf)
+    status = refresh_run_status(run_paths.root, query_lsf_queue=query_lsf)
     if not allow_incomplete and status.state != "complete":
         return {
             "ok": False,
@@ -277,59 +276,56 @@ def export_run(
     with _MergedParquetPool(
         dest, pq, compression=pq_compression, overwrite=overwrite
     ) as pool:
-        for trial_dir in run_paths.trial_dirs():
-            trial = Trial.load(trial_dir)
-            tpaths = TrialPaths(trial_dir)
-            for job in trial.jobs:
-                recon = tpaths.recon(job.subtrial)
-                if allow_incomplete and (
-                    job.state != "complete" or not recon.is_file()
-                ):
-                    continue
-                if not recon.is_file():
-                    raise FileNotFoundError(
-                        f"Missing recon output for trial {trial.trial_num}"
-                        f" subtrial {job.subtrial}: {recon}"
-                    )
-                with uproot.open(recon) as root_file:
-                    selected = _select_trees(root_file, trees)
-                    if not selected:
-                        raise ValueError(f"No data TTrees found in {recon}")
-                    for tree_name in selected:
-                        if merge:
-                            pool.check_target(tree_name)
-                        else:
-                            out_file = (
-                                dest
-                                / tree_name
-                                / f"trial_{trial.trial_num}"
-                                / f"subtrial_{job.subtrial}.parquet"
-                            )
-                            _check_overwrite(out_file, overwrite=overwrite)
-                        table = _tree_to_table(
-                            root_file[tree_name],
-                            trial=trial,
-                            subtrial=job.subtrial,
-                            columns=col_patterns,
-                            float32=float32,
-                            ak=ak,
-                            np=np,
-                            pa=pa,
+        for tpaths, trial, job in run_paths.iter_jobs():
+            recon = tpaths.recon(job.subtrial)
+            if allow_incomplete and (
+                job.state != "complete" or not recon.is_file()
+            ):
+                continue
+            if not recon.is_file():
+                raise FileNotFoundError(
+                    f"Missing recon output for trial {trial.trial_num}"
+                    f" subtrial {job.subtrial}: {recon}"
+                )
+            with uproot.open(recon) as root_file:
+                selected = _select_trees(root_file, trees)
+                if not selected:
+                    raise ValueError(f"No data TTrees found in {recon}")
+                for tree_name in selected:
+                    if merge:
+                        pool.check_target(tree_name)
+                    else:
+                        out_file = (
+                            dest
+                            / tree_name
+                            / f"trial_{trial.trial_num}"
+                            / f"subtrial_{job.subtrial}.parquet"
                         )
-                        if merge:
-                            pool.write(
-                                tree_name,
-                                table,
-                                trial_num=trial.trial_num,
-                                subtrial=job.subtrial,
+                        _check_overwrite(out_file, overwrite=overwrite)
+                    table = _tree_to_table(
+                        root_file[tree_name],
+                        trial=trial,
+                        subtrial=job.subtrial,
+                        columns=col_patterns,
+                        float32=float32,
+                        ak=ak,
+                        np=np,
+                        pa=pa,
+                    )
+                    if merge:
+                        pool.write(
+                            tree_name,
+                            table,
+                            trial_num=trial.trial_num,
+                            subtrial=job.subtrial,
+                        )
+                    else:
+                        with atomic_target(out_file) as tmp:
+                            pq.write_table(
+                                table, tmp, compression=pq_compression
                             )
-                        else:
-                            with atomic_target(out_file) as tmp:
-                                pq.write_table(
-                                    table, tmp, compression=pq_compression
-                                )
-                            files.append(str(out_file))
-                        rows_by_tree[tree_name] += table.num_rows
+                        files.append(str(out_file))
+                    rows_by_tree[tree_name] += table.num_rows
         if merge:
             files.extend(pool.output_files)
 

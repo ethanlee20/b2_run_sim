@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from . import api, client, gate, gate_admin
 from .client import GateClient, GateError
-from .model import Backend, ParquetCompression, format_error
+from .model import Backend, Campaign, ParquetCompression, format_error
 
 try:
     __version__ = version("b2_run_sim")
@@ -71,12 +71,6 @@ def _callback(
     pass
 
 
-@app.command("validate")
-def validate_cmd(campaign: CampaignArg) -> None:
-    """Validate a campaign YAML file."""
-    _run(api.validate, campaign)
-
-
 @app.command("plan")
 def plan_cmd(campaign: CampaignArg) -> None:
     """Show what a campaign would create (no side effects)."""
@@ -112,6 +106,17 @@ def submit_cmd(
     )
 
 
+def _resolve_run_dir(
+    run_dir: Path | None,
+    campaign_path: Path | None,
+) -> Path:
+    if run_dir is not None:
+        return run_dir
+    if campaign_path is None:
+        raise ValueError("Provide --run-dir or --campaign")
+    return Campaign.load(campaign_path).run_dir
+
+
 @app.command("status")
 def status_cmd(
     run_dir: Path | None = None,
@@ -122,7 +127,7 @@ def status_cmd(
     """Refresh job ledger and print aggregate status plus failed-job details."""
     _run(
         lambda: api.status(
-            api.resolve_run_dir(run_dir, campaign),
+            _resolve_run_dir(run_dir, campaign),
             log_tail_lines=tail,
             query_lsf=bjobs,
         )
@@ -156,7 +161,7 @@ def export_cmd(
     """Export recon ROOT trees to flat Parquet files with trial metadata."""
     _run(
         lambda: api.export(
-            api.resolve_run_dir(run_dir, campaign),
+            _resolve_run_dir(run_dir, campaign),
             out_dir=out_dir,
             trees=tree,
             columns=column,

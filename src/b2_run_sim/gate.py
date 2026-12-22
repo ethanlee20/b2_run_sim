@@ -42,7 +42,7 @@ from .runner import (
     LSF_TIMEOUT_SEC,
     active_job_ids,
     query_lsf,
-    refresh_run,
+    refresh_run_status,
 )
 
 DEFAULT_GATE_DIR = Path("~/b2_ai_gate")
@@ -853,7 +853,7 @@ def _verb_status(ctx: _VerbCtx, args: list[str]) -> dict[str, Any]:
 def _verb_cancel(ctx: _VerbCtx, args: list[str]) -> dict[str, Any]:
     _require_args("cancel", args, 2)
     rdir = _safe(ctx.wd, _name(args[0]), "data", _name(args[1]))
-    refresh_run(rdir, query_lsf_queue=True)
+    refresh_run_status(rdir, query_lsf_queue=True)
     jids = active_job_ids(rdir)
     if not jids:
         return {"ok": True, "killed_job_ids": []}

@@ -4,7 +4,6 @@ import csv
 import hashlib
 import io
 import itertools
-import math
 import shutil
 import sys
 from pathlib import Path
@@ -19,19 +18,21 @@ from .model import (
     Campaign,
     CCDSampling,
     GridSampling,
+    Interval,
     JobRecord,
     ParquetCompression,
+    RandomSampling,
     RunPaths,
     Trial,
     TrialPaths,
     atomic_write,
     file_sha256,
-    format_decay,
     format_error,
+    render_decay_text,
     tail_lines,
 )
 from .params import serialize_steer_params
-from .runner import refresh_run, submit_job, write_wrapper
+from .runner import refresh_run_status, submit_job, write_wrapper
 
 _MAX_JOB_SEED = (1 << 31) - 1
 
@@ -49,7 +50,7 @@ def derive_job_seed(
     trial_num: int,
     subtrial: int,
     *,
-    collision_nonce: int = 0,
+    collision_attempt: int = 0,
 ) -> int:
     """Deterministically derive a positive 31-bit per-job RNG seed.
 
@@ -57,7 +58,7 @@ def derive_job_seed(
     split seeds (e.g. ``820001..820007``) or identical seeds across different
     splits never produce overlapping ``B2_RUN_SIM_SEED`` streams.
     """
-    suffix = "" if collision_nonce == 0 else f"\0{collision_nonce}"
+    suffix = "" if collision_attempt == 0 else f"\0{collision_attempt}"
     payload = (
         f"b2_run_sim:job:v1\0{seed}\0{split}\0{trial_num}\0{subtrial}{suffix}"
     ).encode("utf-8")
@@ -65,94 +66,130 @@ def derive_job_seed(
     return 1 + (int.from_bytes(digest[:8], "big") % _MAX_JOB_SEED)
 
 
-def _sample_ccd(
-    campaign: Campaign, cfg: CCDSampling
+def _sample_grid(
+    bounds: dict[str, Interval], cfg: GridSampling
 ) -> list[dict[str, float]]:
-    bounds = campaign.parameter_bounds
-    active = [n for n, b in bounds.items() if b.left < b.right]
-    center = {n: 0.5 * (b.left + b.right) for n, b in bounds.items()}
+    """Return one parameter-value mapping per Cartesian grid point."""
+    names = list(bounds)
+    axes = [
+        np.linspace(bounds[name].left, bounds[name].right, cfg.counts[name])
+        for name in names
+    ]
+    stacked = np.column_stack(
+        [grid.ravel() for grid in np.meshgrid(*axes, indexing="ij")]
+    )
+    return [dict(zip(names, row.tolist())) for row in stacked]
+
+
+def _sample_ccd(
+    bounds: dict[str, Interval], cfg: CCDSampling
+) -> list[dict[str, float]]:
+    """Return one parameter-value mapping per face-centered CCD trial.
+
+    Includes all hypercube corners, face centers, and the box center, each
+    repeated by its configured weight, with fixed parameters held constant.
+    """
+    active = [
+        name
+        for name, interval in bounds.items()
+        if interval.left < interval.right
+    ]
+    center = {
+        name: 0.5 * (interval.left + interval.right)
+        for name, interval in bounds.items()
+    }
 
     rows: list[dict[str, float]] = []
 
     for signs in itertools.product((-1, 1), repeat=len(active)):
-        if cfg.half_fraction and math.prod(signs) != 1:
-            continue
-        point = dict(center)
-        for name, s in zip(active, signs):
-            point[name] = bounds[name].left if s < 0 else bounds[name].right
-        rows.extend(dict(point) for _ in range(cfg.corner_weight))
+        point = center.copy()
+        for name, sign in zip(active, signs):
+            point[name] = bounds[name].left if sign < 0 else bounds[name].right
+        rows.extend(point.copy() for _ in range(cfg.corner_weight))
 
     for name in active:
         for edge in (bounds[name].left, bounds[name].right):
-            point = dict(center)
+            point = center.copy()
             point[name] = edge
-            rows.extend(dict(point) for _ in range(cfg.face_weight))
+            rows.extend(point.copy() for _ in range(cfg.face_weight))
 
-    rows.extend(dict(center) for _ in range(cfg.center_weight))
+    rows.extend(center.copy() for _ in range(cfg.center_weight))
     return rows
 
 
-def sample_parameters(campaign: Campaign) -> list[dict[str, float]]:
-    names = list(campaign.parameter_bounds)
-    if isinstance(campaign.sampling, GridSampling):
-        counts = campaign.sampling.counts
-        axes = [
-            np.linspace(
-                campaign.parameter_bounds[n].left,
-                campaign.parameter_bounds[n].right,
-                counts[n],
-            )
-            for n in names
-        ]
-        stacked = np.column_stack(
-            [g.ravel() for g in np.meshgrid(*axes, indexing="ij")]
-        )
-        return [dict(zip(names, row.tolist())) for row in stacked]
-
-    if isinstance(campaign.sampling, CCDSampling):
-        return _sample_ccd(campaign, campaign.sampling)
-
-    if campaign.seed is None:
+def _sample_random(
+    bounds: dict[str, Interval],
+    cfg: RandomSampling,
+    *,
+    seed: int | None,
+    split: str,
+) -> list[dict[str, float]]:
+    """Return one uniformly sampled parameter-value mapping per trial."""
+    if seed is None:
         raise ValueError("random sampling requires a seed")
-    rng = np.random.default_rng(
-        derive_param_seed(campaign.seed, campaign.split)
-    )
-    lows = [campaign.parameter_bounds[n].left for n in names]
-    highs = [campaign.parameter_bounds[n].right for n in names]
-    samples = rng.uniform(lows, highs, size=(campaign.num_trials, len(names)))
+    names = list(bounds)
+    rng = np.random.default_rng(derive_param_seed(seed, split))
+    lows = [bounds[name].left for name in names]
+    highs = [bounds[name].right for name in names]
+    samples = rng.uniform(lows, highs, size=(cfg.num_trials, len(names)))
     return [dict(zip(names, row.tolist())) for row in samples]
+
+
+def _sample_parameters(campaign: Campaign) -> list[dict[str, float]]:
+    """Return one parameter-value mapping per trial for the campaign."""
+    if isinstance(campaign.sampling, GridSampling):
+        return _sample_grid(campaign.parameter_bounds, campaign.sampling)
+    if isinstance(campaign.sampling, CCDSampling):
+        return _sample_ccd(campaign.parameter_bounds, campaign.sampling)
+    return _sample_random(
+        campaign.parameter_bounds,
+        campaign.sampling,
+        seed=campaign.seed,
+        split=campaign.split,
+    )
+
+
+def _next_job_seed(
+    campaign: Campaign,
+    trial_num: int,
+    subtrial: int,
+    seen_seeds: set[int],
+) -> int | None:
+    """Derive a collision-free per-job seed for ``(trial_num, subtrial)``."""
+    if campaign.seed is None:
+        return None
+    collision_attempt = 0
+    while True:
+        job_seed = derive_job_seed(
+            campaign.seed,
+            campaign.split,
+            trial_num,
+            subtrial,
+            collision_attempt=collision_attempt,
+        )
+        if job_seed not in seen_seeds:
+            seen_seeds.add(job_seed)
+            return job_seed
+        collision_attempt += 1
 
 
 def _make_trials(campaign: Campaign) -> list[Trial]:
     trials: list[Trial] = []
-    n_sub = campaign.num_subtrials_per_trial
+    num_subtrials = campaign.num_subtrials_per_trial
     seen_seeds: set[int] = set()
-    for trial_num, params in enumerate(sample_parameters(campaign)):
-        jobs: list[JobRecord] = []
-        for i in range(n_sub):
-            if campaign.seed is None:
-                job_seed = None
-            else:
-                nonce = 0
-                job_seed = derive_job_seed(
-                    campaign.seed, campaign.split, trial_num, i
-                )
-                while job_seed in seen_seeds:
-                    nonce += 1
-                    job_seed = derive_job_seed(
-                        campaign.seed,
-                        campaign.split,
-                        trial_num,
-                        i,
-                        collision_nonce=nonce,
-                    )
-                seen_seeds.add(job_seed)
-            jobs.append(JobRecord(subtrial=i, seed=job_seed))
+    for trial_num, params in enumerate(_sample_parameters(campaign)):
+        jobs = [
+            JobRecord(
+                subtrial=subtrial,
+                seed=_next_job_seed(campaign, trial_num, subtrial, seen_seeds),
+            )
+            for subtrial in range(num_subtrials)
+        ]
         trials.append(
             Trial(
                 trial_num=trial_num,
                 num_events=campaign.events_per_trial,
-                num_subtrials=n_sub,
+                num_subtrials=num_subtrials,
                 parameter_values=params,
                 jobs=jobs,
             )
@@ -168,12 +205,12 @@ def _write_parameters_csv(path: Path, trials: list[Trial]) -> None:
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=["trial_num", "num_events", *names])
     writer.writeheader()
-    for t in trials:
+    for trial in trials:
         writer.writerow(
             {
-                "trial_num": t.trial_num,
-                "num_events": t.num_events,
-                **t.parameter_values,
+                "trial_num": trial.trial_num,
+                "num_events": trial.num_events,
+                **trial.parameter_values,
             }
         )
     atomic_write(path, buf.getvalue())
@@ -189,55 +226,43 @@ def _load_and_check(
     return campaign, campaign.check_files()
 
 
-def validate(campaign_path: Path | str) -> dict:
-    resolved = str(Path(campaign_path).resolve())
-    campaign, issues = _load_and_check(campaign_path)
-    return {
-        "ok": campaign is not None and not issues,
-        "issues": issues,
-        "campaign_path": resolved,
-        "run_dir": None if campaign is None else str(campaign.run_dir),
-    }
-
-
 def plan(campaign_path: Path | str) -> dict:
     campaign, issues = _load_and_check(campaign_path)
     if campaign is None:
         return {"ok": False, "issues": issues}
-    base = campaign.model_dump(
-        exclude={
-            "parent_dir",
-            "sim_steer",
-            "recon_steer",
-            "template_dec",
-            "parameter_bounds",
-            "decay_template_hash",
-            "sim_steer_hash",
-            "recon_steer_hash",
-            "params_schema_hash",
-        }
-    )
     return {
         "ok": not issues,
         "issues": issues,
-        **base,
+        **campaign.to_yaml_dict(absolute_paths=True),
         "run_dir": str(campaign.run_dir),
         "num_trials": campaign.num_trials,
         "jobs_total": campaign.jobs_total,
         "events_per_trial": campaign.events_per_trial,
         "events_per_subtrial": campaign.events_per_subtrial,
-        "parameter_names": sorted(campaign.parameter_bounds),
-        "sim_steer": str(campaign.sim_steer_path),
-        "recon_steer": str(campaign.recon_steer_path),
-        "template_dec": str(campaign.template_dec_path),
-        "steering_contract": {
-            "sim": "basf2 sim_steer decay out n_events",
-            "recon": "basf2 recon_steer sim out",
-        },
     }
 
 
+def _verify_existing_run(
+    run_paths: RunPaths, campaign: Campaign, *, exist_ok: bool
+) -> None:
+    """Validate that an existing run directory may be safely reused."""
+    if not exist_ok:
+        raise FileExistsError(
+            f"Run directory already exists: {run_paths.root}."
+            " Pass exist_ok=True to reuse an identical layout."
+        )
+    if not run_paths.campaign.is_file():
+        raise FileExistsError(
+            f"Run directory exists without campaign.yaml: {run_paths.root}"
+        )
+    if Campaign.from_run(run_paths.root).identity() != campaign.identity():
+        raise FileExistsError(
+            f"Run directory exists with different campaign: {run_paths.root}"
+        )
+
+
 def setup(campaign_path: Path | str, *, exist_ok: bool = False) -> dict:
+    """Create the run directory, per-trial decay files, and initial status."""
     campaign, issues = _load_and_check(campaign_path)
     if campaign is None or issues:
         return {
@@ -250,30 +275,22 @@ def setup(campaign_path: Path | str, *, exist_ok: bool = False) -> dict:
     run_paths = RunPaths(campaign.run_dir)
 
     if run_paths.root.exists():
-        if not exist_ok:
-            raise FileExistsError(
-                f"Run directory already exists: {run_paths.root}."
-                " Pass exist_ok=True to reuse an identical layout."
-            )
-        if not run_paths.campaign.is_file():
-            raise FileExistsError(
-                f"Run directory exists without campaign.yaml: {run_paths.root}"
-            )
-        if Campaign.from_run(run_paths.root).identity() != campaign.identity():
-            raise FileExistsError(
-                f"Run directory exists with different campaign:"
-                f" {run_paths.root}"
-            )
-        status = refresh_run(run_paths.root, query_lsf_queue=False)
+        _verify_existing_run(run_paths, campaign, exist_ok=exist_ok)
+        run_status = refresh_run_status(
+            run_paths.root, query_lsf_queue=False
+        )
         return {
             "ok": True,
             "run_dir": str(run_paths.root),
-            "status": status.model_dump(),
+            "status": run_status.model_dump(),
         }
 
-    template = campaign.template_dec_path.read_text(encoding="utf-8")
+    decay_template = campaign.template_dec_path.read_text(encoding="utf-8")
     trials = _make_trials(campaign)
-    decays = [format_decay(template, t.parameter_values) for t in trials]
+    decay_texts = [
+        render_decay_text(decay_template, trial.parameter_values)
+        for trial in trials
+    ]
 
     run_paths.root.mkdir(parents=True, exist_ok=False)
     try:
@@ -283,7 +300,7 @@ def setup(campaign_path: Path | str, *, exist_ok: bool = False) -> dict:
                 campaign.to_yaml_dict(absolute_paths=True), sort_keys=False
             ),
         )
-        if campaign.sim_params or campaign.recon_params:
+        if campaign.has_steer_params:
             atomic_write(
                 run_paths.steer_params,
                 serialize_steer_params(
@@ -291,21 +308,24 @@ def setup(campaign_path: Path | str, *, exist_ok: bool = False) -> dict:
                 ),
             )
         shutil.copy2(campaign.template_dec_path, run_paths.template)
-        for trial, decay_text in zip(trials, decays):
-            tpaths = run_paths.trial(trial.trial_num)
-            tpaths.root.mkdir()
-            atomic_write(tpaths.decay, decay_text)
-            trial.save(tpaths.root)
+        for trial, decay_text in zip(trials, decay_texts):
+            trial_paths = run_paths.trial(trial.trial_num)
+            trial_paths.root.mkdir()
+            atomic_write(trial_paths.decay, decay_text)
+            trial.save(trial_paths.root)
         _write_parameters_csv(run_paths.parameters, trials)
-        status = refresh_run(run_paths.root, query_lsf_queue=False)
+        run_status = refresh_run_status(
+            run_paths.root, query_lsf_queue=False
+        )
     except BaseException:
+        # Clean up half-built run dir (even on Ctrl+C), then re-raise.
         shutil.rmtree(run_paths.root, ignore_errors=True)
         raise
 
     return {
         "ok": True,
         "run_dir": str(run_paths.root),
-        "status": status.model_dump(),
+        "status": run_status.model_dump(),
     }
 
 
@@ -318,20 +338,17 @@ def _actionable_jobs(
     planned: list[tuple[TrialPaths, Trial, JobRecord]] = []
     skipped = 0
     allowed = ("failed",) if only_failed else ("ready", "failed")
-    for trial_dir in run_paths.trial_dirs():
-        trial = Trial.load(trial_dir)
-        tpaths = TrialPaths(trial_dir)
-        for job in trial.jobs:
-            if job.state not in allowed:
-                continue
-            if (
-                job.state == "failed"
-                and max_retries is not None
-                and job.retries >= max_retries
-            ):
-                skipped += 1
-                continue
-            planned.append((tpaths, trial, job))
+    for trial_paths, trial, job in run_paths.iter_jobs():
+        if job.state not in allowed:
+            continue
+        if (
+            job.state == "failed"
+            and max_retries is not None
+            and job.retries >= max_retries
+        ):
+            skipped += 1
+            continue
+        planned.append((trial_paths, trial, job))
     return planned, skipped
 
 
@@ -342,20 +359,15 @@ def _verify_provenance(run_paths: RunPaths, campaign: Campaign) -> Path:
         if run_paths.template.is_file()
         else campaign.template_dec_path
     )
-    if (
-        campaign.decay_template_hash is not None
-        and file_sha256(template_path) != campaign.decay_template_hash
-    ):
-        raise RuntimeError(
-            f"Decay template hash mismatch: {template_path}"
-        )
-    for label, spath, shash in (
+    for label, path, expected_hash in (
+        ("decay_template", template_path, campaign.decay_template_hash),
         ("sim_steer", campaign.sim_steer_path, campaign.sim_steer_hash),
         ("recon_steer", campaign.recon_steer_path, campaign.recon_steer_hash),
     ):
-        if shash is not None and file_sha256(spath) != shash:
-            raise RuntimeError(f"{label} hash mismatch since setup: {spath}")
-    if campaign.sim_params or campaign.recon_params:
+        if expected_hash is not None and file_sha256(path) != expected_hash:
+            raise RuntimeError(f"{label} hash mismatch since setup: {path}")
+
+    if campaign.has_steer_params:
         expected_params = serialize_steer_params(
             campaign.sim_params, campaign.recon_params
         )
@@ -371,6 +383,82 @@ def _verify_provenance(run_paths: RunPaths, campaign: Campaign) -> Path:
     return template_path
 
 
+def _submit_one_job(
+    trial_paths: TrialPaths,
+    campaign: Campaign,
+    trial: Trial,
+    job: JobRecord,
+    *,
+    decay_template: str | None,
+    dry_run: bool,
+    backend: Backend,
+    verbose: bool,
+) -> dict:
+    """Prepare files, submit one subtrial job, and persist its JobRecord."""
+    subtrial = job.subtrial
+    was_failed = job.state == "failed"
+    wrapper = trial_paths.wrapper(subtrial)
+
+    if not dry_run:
+        if not trial_paths.decay.is_file():
+            assert decay_template is not None
+            atomic_write(
+                trial_paths.decay,
+                render_decay_text(decay_template, trial.parameter_values),
+            )
+        for stale in (
+            trial_paths.exit_code(subtrial),
+            trial_paths.started(subtrial),
+            trial_paths.recon(subtrial),
+        ):
+            stale.unlink(missing_ok=True)
+        write_wrapper(
+            trial_paths,
+            campaign,
+            trial,
+            job,
+            attempt=job.retries + (2 if was_failed else 1),
+        )
+
+    result = submit_job(
+        wrapper,
+        queue=campaign.queue,
+        lsf_log=trial_paths.lsf_log(subtrial),
+        dry_run=dry_run,
+        backend=backend,
+    )
+    if verbose:
+        prefix = "[dry-run] " if dry_run else ""
+        print(
+            f"{prefix}trial={trial.trial_num} subtrial={subtrial}"
+            f" job_id={result.job_id} cmd={result.command}",
+            file=sys.stderr,
+        )
+    if not dry_run:
+        job.job_id = result.job_id
+        job.log_path = str(trial_paths.log(subtrial))
+        job.wrapper_path = str(wrapper)
+        if was_failed:
+            job.retries += 1
+        if backend == "local" and result.returncode != 0:
+            job.state = "failed"
+            job.exit_code = result.returncode
+            job.error = f"local job failed (exit {result.returncode})"
+        else:
+            job.state = "submitted"
+            job.exit_code = None
+            job.error = None
+        trial.save(trial_paths.root)
+
+    return {
+        "trial_num": trial.trial_num,
+        "subtrial": subtrial,
+        "command": result.command,
+        "job_id": result.job_id,
+        "dry_run": result.dry_run,
+    }
+
+
 def submit(
     campaign_path: Path | str,
     *,
@@ -384,6 +472,7 @@ def submit(
     job_wait_sec: float = 0.1,
     verbose: bool = True,
 ) -> dict:
+    """Submit ready/failed jobs for a campaign (dry-run by default)."""
     campaign, issues = _load_and_check(campaign_path)
     if campaign is None or issues:
         return {"ok": False, "issues": issues}
@@ -420,82 +509,36 @@ def submit(
             f" max_jobs={campaign.max_jobs}"
         )
 
-    template = None if dry_run else template_path.read_text(encoding="utf-8")
+    decay_template = (
+        None if dry_run else template_path.read_text(encoding="utf-8")
+    )
     results: list[dict] = []
     submitted = 0
 
     try:
-        for idx, (tpaths, trial, job) in enumerate(planned):
-            i = job.subtrial
-            was_failed = job.state == "failed"
-            wrapper = tpaths.wrapper(i)
-
-            if not dry_run:
-                if not tpaths.decay.is_file():
-                    assert template is not None
-                    atomic_write(
-                        tpaths.decay,
-                        format_decay(template, trial.parameter_values),
-                    )
-                for stale in (
-                    tpaths.exit_code(i),
-                    tpaths.started(i),
-                    tpaths.recon(i),
-                ):
-                    stale.unlink(missing_ok=True)
-                write_wrapper(
-                    tpaths,
+        for idx, (trial_paths, trial, job) in enumerate(planned):
+            results.append(
+                _submit_one_job(
+                    trial_paths,
                     campaign,
                     trial,
                     job,
-                    attempt=job.retries + (2 if was_failed else 1),
+                    decay_template=decay_template,
+                    dry_run=dry_run,
+                    backend=backend,
+                    verbose=verbose,
                 )
-
-            res = submit_job(
-                wrapper,
-                queue=campaign.queue,
-                lsf_log=tpaths.lsf_log(i),
-                dry_run=dry_run,
-                backend=backend,
             )
-            results.append(
-                {
-                    "trial_num": trial.trial_num,
-                    "subtrial": i,
-                    "command": res.command,
-                    "job_id": res.job_id,
-                    "dry_run": res.dry_run,
-                }
-            )
-            if verbose:
-                prefix = "[dry-run] " if dry_run else ""
-                print(
-                    f"{prefix}trial={trial.trial_num} subtrial={i}"
-                    f" job_id={res.job_id} cmd={res.command}",
-                    file=sys.stderr,
-                )
             if not dry_run:
-                job.job_id = res.job_id
-                job.log_path = str(tpaths.log(i))
-                job.wrapper_path = str(wrapper)
-                if was_failed:
-                    job.retries += 1
-                if backend == "local" and res.returncode != 0:
-                    job.state = "failed"
-                    job.exit_code = res.returncode
-                    job.error = f"local job failed (exit {res.returncode})"
-                else:
-                    job.state = "submitted"
-                    job.exit_code = None
-                    job.error = None
-                trial.save(tpaths.root)
                 submitted += 1
                 if backend == "lsf" and idx + 1 < len(planned):
                     sleep(job_wait_sec)
                     if submitted % batch_size == 0:
                         sleep(batch_wait_sec)
     finally:
-        status = refresh_run(run_paths.root, query_lsf_queue=False)
+        run_status = refresh_run_status(
+            run_paths.root, query_lsf_queue=False
+        )
 
     return {
         "ok": True,
@@ -504,8 +547,39 @@ def submit(
         "submitted_jobs": 0 if dry_run else submitted,
         "skipped_max_retries": skipped_max_retries,
         "jobs": results,
-        "status": status.model_dump(),
+        "status": run_status.model_dump(),
     }
+
+
+def _format_failed_job(
+    trial_paths: TrialPaths,
+    trial: Trial,
+    job: JobRecord,
+    log_tail_lines: int,
+) -> dict:
+    """Build a JSON-serializable summary (with optional log tails) for a failed job."""
+    failed_job: dict = {
+        "trial_num": trial.trial_num,
+        **job.model_dump(
+            include={
+                "subtrial",
+                "job_id",
+                "exit_code",
+                "log_path",
+                "error",
+                "retries",
+            }
+        ),
+    }
+    if log_tail_lines > 0:
+        log_file = trial_paths.log(job.subtrial)
+        if log_file.is_file():
+            failed_job["log_tail"] = tail_lines(log_file, log_tail_lines)
+        lsf_log = trial_paths.lsf_log(job.subtrial)
+        if lsf_log.is_file():
+            failed_job["lsf_log_path"] = str(lsf_log)
+            failed_job["lsf_log_tail"] = tail_lines(lsf_log, log_tail_lines)
+    return failed_job
 
 
 def status(
@@ -514,52 +588,18 @@ def status(
     log_tail_lines: int = 20,
     query_lsf: bool = True,
 ) -> dict:
-    run_status = refresh_run(run_dir, query_lsf_queue=query_lsf)
-    failed: list[dict] = []
-    for trial_dir in RunPaths(Path(run_dir)).trial_dirs():
-        trial = Trial.load(trial_dir)
-        tpaths = TrialPaths(trial_dir)
-        for job in trial.jobs:
-            if job.state != "failed":
-                continue
-            entry: dict = {
-                "trial_num": trial.trial_num,
-                **job.model_dump(
-                    include={
-                        "subtrial",
-                        "job_id",
-                        "exit_code",
-                        "log_path",
-                        "error",
-                        "retries",
-                    }
-                ),
-            }
-            if log_tail_lines > 0:
-                log_file = tpaths.log(job.subtrial)
-                if log_file.is_file():
-                    entry["log_tail"] = tail_lines(log_file, log_tail_lines)
-                lsf_log = tpaths.lsf_log(job.subtrial)
-                if lsf_log.is_file():
-                    entry["lsf_log_path"] = str(lsf_log)
-                    entry["lsf_log_tail"] = tail_lines(lsf_log, log_tail_lines)
-            failed.append(entry)
+    """Refresh job states and return aggregate counts plus failed-job details."""
+    run_status = refresh_run_status(run_dir, query_lsf_queue=query_lsf)
+    failed_jobs = [
+        _format_failed_job(trial_paths, trial, job, log_tail_lines)
+        for trial_paths, trial, job in RunPaths(Path(run_dir)).iter_jobs()
+        if job.state == "failed"
+    ]
     return {
         "ok": True,
         "status": run_status.model_dump(),
-        "failed_jobs": failed,
+        "failed_jobs": failed_jobs,
     }
-
-
-def resolve_run_dir(
-    run_dir: Path | str | None,
-    campaign_path: Path | str | None,
-) -> Path:
-    if run_dir is not None:
-        return Path(run_dir)
-    if campaign_path is None:
-        raise ValueError("Provide --run-dir or --campaign")
-    return Campaign.load(campaign_path).run_dir
 
 
 def export(
