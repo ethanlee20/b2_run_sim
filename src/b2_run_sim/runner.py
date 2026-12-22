@@ -22,6 +22,9 @@ from .model import (
 
 BSUB_JOB_RE = re.compile(r"Job <(\d+)> is submitted")
 LSF_TIMEOUT_SEC = 30
+LSF_RUNNING_STATES = frozenset({"RUN", "USUSP", "SSUSP"})
+LSF_PENDING_STATES = frozenset({"PEND", "PSUSP", "WAIT"})
+LSF_LIVE_STATES = LSF_RUNNING_STATES | LSF_PENDING_STATES
 
 
 @dataclass(frozen=True)
@@ -229,9 +232,9 @@ def refresh_job(
 
     if lsf_states is not None and job.job_id.isdigit():
         stat = lsf_states.get(job.job_id)
-        if stat in ("RUN", "USUSP", "SSUSP"):
+        if stat in LSF_RUNNING_STATES:
             job.state = "running"
-        elif stat in ("PEND", "PSUSP", "WAIT"):
+        elif stat in LSF_PENDING_STATES:
             job.state = "submitted"
         elif stat == "DONE":
             if recon_ok:
@@ -252,6 +255,21 @@ def refresh_job(
     elif job.state == "ready":
         job.state = "submitted"
     return job
+
+
+def active_job_ids(run_dir: Path | str) -> list[str]:
+    """Return sorted numeric LSF job IDs currently submitted/running in a run."""
+    rdir = Path(run_dir)
+    if not rdir.is_dir():
+        return []
+    jids: set[str] = set()
+    for tdir in RunPaths(rdir).trial_dirs():
+        if TrialPaths(tdir).metadata.is_file():
+            for job in Trial.load(tdir).jobs:
+                jid = job.job_id or ""
+                if job.state in ("submitted", "running") and jid.isdigit():
+                    jids.add(jid)
+    return sorted(jids)
 
 
 def refresh_run(

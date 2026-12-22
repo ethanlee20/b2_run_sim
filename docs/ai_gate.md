@@ -144,18 +144,18 @@ b2-run-sim gate add-profile btokstll \
   --description "Universal parameterized B0 -> K*0 l+ l- profile"
 ```
 
-* Supported parameter types: `bool`, `int`, `float` (with optional `min`/`max`, `nullable`), `enum` (`choices`), `str` (requires `pattern` and blocks path/shell/quote chars), `intervals` (`[[lo, hi], ...]`), and `str_list` (`choices` and/or `pattern`).
+* Supported parameter types (zero free-form strings or regexes): `bool`, `int`, `float` (optional `min`/`max`, `nullable`), `enum` (`choices`), `intervals` (`[[lo, hi], ...]`), and `str_list` (explicit `choices` allowlist).
 * `info` and `show-profile` expose each profile's `params_schema` and SHA-256 so agents can self-configure without guessing.
 * Agents pass pure data under `sim_params` / `recon_params` in `campaign.yaml`. The gate validates every value strictly against the profile's schema (rejecting unknown keys or out-of-range values), freezes `steer_params.json` into the run directory, verifies it before submission, and exports `B2_RUN_SIM_PARAMS_JSON` to the steering scripts.
 * `submit` returns compact counts by default (pass `--verbose` to include the full per-job list).
 
-## Reviewing Rare Steering Updates (`diff-profile` / `update-profile`)
+## Reviewing Rare Steering Updates (`update-profile`)
 
-When a steering script or schema genuinely needs a code change, review only the unified diff before applying:
+When a steering script or schema genuinely needs a code change, preview the unified diff (dry-run by default) before passing `--apply`:
 
 ```bash
 # Preview unified diff + SHA-256 delta (dry-run, no files modified)
-b2-run-sim gate diff-profile btokstll --gate-dir ~/b2_ai_gate --sim new_sim.py --raw
+b2-run-sim gate update-profile btokstll --gate-dir ~/b2_ai_gate --sim new_sim.py --raw
 
 # Apply only the reviewed file(s) atomically as read-only (0444)
 b2-run-sim gate update-profile btokstll --gate-dir ~/b2_ai_gate --sim new_sim.py --apply --raw
@@ -177,4 +177,4 @@ client.export("demo", "train", merge=True)
 client.fetch("demo", "train/gen.parquet", "local/gen.parquet")
 ```
 
-Or from the shell: `b2-run-sim remote info --host kekcc-ai --wsl`.
+Or from the shell (supports any gate verb): `b2-run-sim remote --host kekcc-ai --wsl -- info`.

@@ -16,7 +16,6 @@ from b2_run_sim import (
     GateError,
     ProfileParamsSchema,
     gate_add_profile,
-    gate_diff_profile,
     gate_dispatch,
     gate_doctor,
     gate_init,
@@ -61,10 +60,6 @@ recon:
     type: enum
     choices: ["gen", "det"]
     default: "gen"
-  tag:
-    type: str
-    pattern: "^[A-Za-z0-9_]+$"
-    default: "std"
   extra_vars:
     type: str_list
     choices: ["R2", "cosTBTO", "cosTBz"]
@@ -107,7 +102,7 @@ def test_params_schema_validation_and_security_rejections(tmp_path: Path):
         "q2_min": None,
         "q2_vetoes": [],
     }
-    assert rec_d == {"extra_vars": [], "mode": "gen", "tag": "std"}
+    assert rec_d == {"extra_vars": [], "mode": "gen"}
 
     # Valid overrides accepted
     sim_v, rec_v = schema.validate_params(
@@ -140,32 +135,12 @@ def test_params_schema_validation_and_security_rejections(tmp_path: Path):
         with pytest.raises(ValueError):
             schema.validate_params(bad, {})
 
-    # Reject injection / path chars even if a permissive regex were written
-    loose = ProfileParamsSchema.model_validate(
-        {
-            "recon": {
-                "free": {
-                    "type": "str",
-                    "pattern": "^.+$",
-                    "default": "safe",
-                }
-            }
-        }
-    )
-    for evil in (
-        "../etc/passwd",
-        "/tmp/x",
-        "a;id",
-        "$(whoami)",
-        "`id`",
-        "a\nb",
-        "a'b",
-        'a"b',
-    ):
+    # Schema rejects unsafe choices, free-form str type, or bad defaults
+    for evil in ("../etc/passwd", "/tmp/x", "a;id", "$(whoami)", "a\nb"):
         with pytest.raises(ValueError):
-            loose.validate_params({}, {"free": evil})
-
-    # Schema itself rejects unsafe specs (str without pattern, bad default)
+            ProfileParamsSchema.model_validate(
+                {"recon": {"x": {"type": "enum", "choices": [evil], "default": evil}}}
+            )
     with pytest.raises(ValueError):
         ProfileParamsSchema.model_validate(
             {"sim": {"x": {"type": "str", "default": "ok"}}}
@@ -318,18 +293,17 @@ def test_gate_diff_and_update_profile(tmp_path: Path):
     gate_init(gate_dir=gd, work_dir=wd, verify=False)
     gate_add_profile(gd, "p1", sim_v1, rec_v1, description="v1")
 
-    # Dry-run diff-profile & update-profile do not modify installed files
-    diff = gate_diff_profile(gd, "p1", sim=sim_v2, params_schema=schema_v1)
-    assert diff["ok"] and diff["changed"] is True
-    assert diff["files"]["sim"]["lines_added"] == 2
-    assert diff["files"]["sim"]["lines_removed"] == 1
-    assert "-y = 2" in diff["files"]["sim"]["diff"]
-    assert "+y = 3" in diff["files"]["sim"]["diff"]
-    raw_txt = format_profile_diff_raw(diff)
+    # Dry-run update-profile previews unified diff without modifying files
+    dry = gate_update_profile(
+        gd, "p1", sim=sim_v2, params_schema=schema_v1, apply=False
+    )
+    assert dry["ok"] and dry["changed"] is True and dry["applied"] is False
+    assert dry["files"]["sim"]["lines_added"] == 2
+    assert dry["files"]["sim"]["lines_removed"] == 1
+    assert "-y = 2" in dry["files"]["sim"]["diff"]
+    assert "+y = 3" in dry["files"]["sim"]["diff"]
+    raw_txt = format_profile_diff_raw(dry)
     assert "CHANGED (dry-run)" in raw_txt and "+y = 3" in raw_txt
-
-    dry = gate_update_profile(gd, "p1", sim=sim_v2, apply=False)
-    assert dry["applied"] is False
     assert (gd / "profiles" / "p1" / "steer_sim.py").read_text("utf-8") == (
         "x = 1\ny = 2\n"
     )
@@ -347,13 +321,13 @@ def test_gate_diff_and_update_profile(tmp_path: Path):
     )
     assert (gd / "profiles" / "p1" / "params_schema.yaml").is_file()
 
-    # CLI smoke test for diff-profile --raw
+    # CLI smoke test for dry-run update-profile --raw
     runner = CliRunner()
     cli_res = runner.invoke(
         app,
         [
             "gate",
-            "diff-profile",
+            "update-profile",
             "p1",
             "--gate-dir",
             str(gd),

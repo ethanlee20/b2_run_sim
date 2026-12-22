@@ -1,4 +1,5 @@
 import json
+import shlex
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Annotated
@@ -348,46 +349,6 @@ def gate_add_profile_cmd(
     )
 
 
-@gate_app.command("diff-profile")
-def gate_diff_profile_cmd(
-    name: str,
-    sim: Annotated[
-        Path | None, typer.Option("--sim", exists=True, dir_okay=False)
-    ] = None,
-    recon: Annotated[
-        Path | None, typer.Option("--recon", exists=True, dir_okay=False)
-    ] = None,
-    params_schema: Annotated[
-        Path | None,
-        typer.Option("--params-schema", exists=True, dir_okay=False),
-    ] = None,
-    description: str | None = None,
-    gate_dir: Path = gate.DEFAULT_GATE_DIR,
-    raw: Annotated[
-        bool,
-        typer.Option(
-            "--raw", help="Print human-readable unified diff instead of JSON."
-        ),
-    ] = False,
-) -> None:
-    """Show a unified diff between proposed files and an installed profile."""
-    try:
-        payload = gate_admin.gate_diff_profile(
-            gate_dir,
-            name,
-            sim=sim,
-            recon=recon,
-            params_schema=params_schema,
-            description=description,
-        )
-    except _CLI_ERRORS as exc:
-        _emit({"ok": False, "issues": format_error(exc)}, code=1)
-    if raw:
-        typer.echo(gate_admin.format_profile_diff_raw(payload), nl=False)
-        raise typer.Exit(code=0)
-    _emit(payload, code=0)
-
-
 @gate_app.command("update-profile")
 def gate_update_profile_cmd(
     name: str,
@@ -417,7 +378,7 @@ def gate_update_profile_cmd(
         ),
     ] = False,
 ) -> None:
-    """Preview (dry-run) or apply partial updates to an installed profile."""
+    """Preview unified diff (default) or apply updates to a gate profile."""
     try:
         payload = gate_admin.gate_update_profile(
             gate_dir,
@@ -448,132 +409,60 @@ def gate_dispatch_cmd(
     raise typer.Exit(code=code)
 
 
-remote_app = typer.Typer(
-    add_completion=False,
-    pretty_exceptions_enable=False,
-    rich_markup_mode=None,
-    help="Retry-safe local client commands for a remote b2-run-sim SSH gate.",
-)
-app.add_typer(remote_app, name="remote")
-
-
-def _make_client(
-    host: str | None,
-    wsl: bool,
-    retries: int,
-    timeout: int,
-) -> GateClient:
+@app.command("remote")
+def remote_cmd(
+    verb_args: Annotated[
+        list[str],
+        typer.Argument(
+            help=(
+                "Gate verb and args (use `--` before flags,"
+                " e.g. `-- submit c s --dry-run`)."
+            )
+        ),
+    ],
+    host: Annotated[
+        str | None,
+        typer.Option("--host", help="SSH alias (or B2_RUN_SIM_GATE_HOST)."),
+    ] = None,
+    wsl: Annotated[
+        bool,
+        typer.Option("--wsl/--no-wsl", help="Invoke ssh via WSL (Windows)."),
+    ] = False,
+    retries: Annotated[int, typer.Option("--retries", min=1)] = 5,
+    timeout: Annotated[int, typer.Option("--timeout", min=1)] = 15,
+    stdin_file: Annotated[
+        Path | None,
+        typer.Option("--stdin", exists=True, dir_okay=False),
+    ] = None,
+    out_file: Annotated[
+        Path | None,
+        typer.Option("--out", help="Write binary response (e.g. fetch) here."),
+    ] = None,
+) -> None:
+    """Run any remote gate verb with automatic SSH exit-255 retries."""
     transport: client.Transport | None = "wsl" if wsl else None
-    return GateClient(
-        host=host,
-        transport=transport,
-        retries=retries,
-        connect_timeout=timeout,
-    )
+    cmd_str = shlex.join(verb_args)
 
-
-HostOpt = Annotated[
-    str | None,
-    typer.Option(
-        "--host",
-        help="SSH host alias (defaults to B2_RUN_SIM_GATE_HOST).",
-    ),
-]
-WslOpt = Annotated[
-    bool,
-    typer.Option("--wsl/--no-wsl", help="Invoke ssh via WSL (Windows)."),
-]
-RetriesOpt = Annotated[int, typer.Option("--retries", min=1)]
-TimeoutOpt = Annotated[int, typer.Option("--timeout", min=1)]
-
-
-@remote_app.command("info")
-def remote_info_cmd(
-    host: HostOpt = None,
-    wsl: WslOpt = False,
-    retries: RetriesOpt = 5,
-    timeout: TimeoutOpt = 15,
-) -> None:
-    """Query remote gate profiles, parameter schemas, limits, and campaigns."""
-    _run(lambda: _make_client(host, wsl, retries, timeout).info())
-
-
-@remote_app.command("show-profile")
-def remote_show_profile_cmd(
-    profile: str,
-    host: HostOpt = None,
-    wsl: WslOpt = False,
-    retries: RetriesOpt = 5,
-    timeout: TimeoutOpt = 15,
-) -> None:
-    """Fetch read-only steering files and schema for a remote profile."""
-    _run(
-        lambda: _make_client(host, wsl, retries, timeout).show_profile(profile)
-    )
-
-
-@remote_app.command("status")
-def remote_status_cmd(
-    campaign: str,
-    split: str,
-    bjobs: bool = True,
-    host: HostOpt = None,
-    wsl: WslOpt = False,
-    retries: RetriesOpt = 5,
-    timeout: TimeoutOpt = 15,
-) -> None:
-    """Query status of a remote campaign split."""
-    _run(
-        lambda: _make_client(host, wsl, retries, timeout).status(
-            campaign, split, query_lsf=bjobs
-        )
-    )
-
-
-@remote_app.command("submit")
-def remote_submit_cmd(
-    campaign: str,
-    split: str,
-    dry_run: bool = False,
-    failed: bool = False,
-    verbose: bool = False,
-    host: HostOpt = None,
-    wsl: WslOpt = False,
-    retries: RetriesOpt = 5,
-    timeout: TimeoutOpt = 15,
-) -> None:
-    """Submit a remote campaign split (compact output by default)."""
-    _run(
-        lambda: _make_client(host, wsl, retries, timeout).submit(
-            campaign,
-            split,
-            dry_run=dry_run,
-            only_failed=failed,
-            verbose=verbose,
-        )
-    )
-
-
-@remote_app.command("fetch")
-def remote_fetch_cmd(
-    campaign: str,
-    remote_rel: str,
-    dest: Path,
-    host: HostOpt = None,
-    wsl: WslOpt = False,
-    retries: RetriesOpt = 5,
-    timeout: TimeoutOpt = 15,
-) -> None:
-    """Download an exported Parquet or JSON atomically from the remote gate."""
     def _do() -> dict:
-        out = _make_client(host, wsl, retries, timeout).fetch(
-            campaign, remote_rel, dest
+        gc = GateClient(
+            host=host,
+            transport=transport,
+            retries=retries,
+            connect_timeout=timeout,
         )
-        return {
-            "ok": True,
-            "path": str(out),
-            "bytes": out.stat().st_size,
-        }
+        if out_file is not None:
+            if verb_args[0] != "fetch" or len(verb_args) != 3:
+                raise ValueError("--out is only valid with `fetch <camp> <rel>`")
+            saved = gc.fetch(verb_args[1], verb_args[2], out_file)
+            return {
+                "ok": True,
+                "path": str(saved),
+                "bytes": saved.stat().st_size,
+            }
+        stdin_text = (
+            None if stdin_file is None else stdin_file.read_text("utf-8")
+        )
+        return gc.call_json(cmd_str, stdin_text=stdin_text)
 
     _run(_do)
 

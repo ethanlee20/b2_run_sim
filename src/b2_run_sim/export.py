@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import os
-import tempfile
 from collections import defaultdict
+from contextlib import ExitStack
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
@@ -103,7 +102,14 @@ class _MergedParquetPool:
         self._pq = pq
         self._compression = compression
         self._overwrite = overwrite
-        self._writers: dict[str, tuple[Any, Path, Path]] = {}
+        self._stack = ExitStack()
+        self._writers: dict[str, tuple[Any, Path]] = {}
+
+    def __enter__(self) -> _MergedParquetPool:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._stack.__exit__(exc_type, exc, tb)
 
     def check_target(self, tree_name: str) -> None:
         if tree_name not in self._writers:
@@ -111,25 +117,20 @@ class _MergedParquetPool:
                 self._dest / f"{tree_name}.parquet", overwrite=self._overwrite
             )
 
-    def write(self, tree_name: str, table, *, trial_num: int, subtrial: int) -> None:
+    def write(
+        self, tree_name: str, table, *, trial_num: int, subtrial: int
+    ) -> None:
         if tree_name not in self._writers:
             out_file = self._dest / f"{tree_name}.parquet"
-            out_file.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(
-                prefix=f".{out_file.name}.", suffix=".tmp", dir=out_file.parent
-            )
-            os.close(fd)
-            tmp_path = Path(tmp_name)
-            try:
-                writer = self._pq.ParquetWriter(
-                    tmp_path, table.schema, compression=self._compression
+            tmp = self._stack.enter_context(atomic_target(out_file))
+            writer = self._stack.enter_context(
+                self._pq.ParquetWriter(
+                    tmp, table.schema, compression=self._compression
                 )
-            except BaseException:
-                tmp_path.unlink(missing_ok=True)
-                raise
-            self._writers[tree_name] = (writer, tmp_path, out_file)
+            )
+            self._writers[tree_name] = (writer, out_file)
         else:
-            writer, _, _ = self._writers[tree_name]
+            writer, _ = self._writers[tree_name]
             if not table.schema.equals(writer.schema):
                 raise ValueError(
                     f"Schema mismatch while merging tree {tree_name!r}"
@@ -137,23 +138,11 @@ class _MergedParquetPool:
                 )
         writer.write_table(table)
 
-    def commit(self) -> list[str]:
-        committed: list[str] = []
-        for tree_name in sorted(self._writers):
-            writer, tmp_path, out_file = self._writers[tree_name]
-            writer.close()
-            os.replace(tmp_path, out_file)
-            committed.append(str(out_file))
-        self._writers.clear()
-        return committed
-
-    def abort(self) -> None:
-        for writer, tmp_path, _ in self._writers.values():
-            try:
-                writer.close()
-            finally:
-                tmp_path.unlink(missing_ok=True)
-        self._writers.clear()
+    @property
+    def output_files(self) -> list[str]:
+        return [
+            str(self._writers[name][1]) for name in sorted(self._writers)
+        ]
 
 
 def _tree_to_table(
@@ -285,11 +274,9 @@ def export_run(
     dest = Path(out_dir) if out_dir is not None else run_paths.root / "parquet"
     rows_by_tree: dict[str, int] = defaultdict(int)
     files: list[str] = []
-    pool = _MergedParquetPool(
+    with _MergedParquetPool(
         dest, pq, compression=pq_compression, overwrite=overwrite
-    )
-
-    try:
+    ) as pool:
         for trial_dir in run_paths.trial_dirs():
             trial = Trial.load(trial_dir)
             tpaths = TrialPaths(trial_dir)
@@ -344,10 +331,7 @@ def export_run(
                             files.append(str(out_file))
                         rows_by_tree[tree_name] += table.num_rows
         if merge:
-            files.extend(pool.commit())
-    except BaseException:
-        pool.abort()
-        raise
+            files.extend(pool.output_files)
 
     if not files:
         raise ValueError(f"No completed recon ROOT files found in {run_dir}")

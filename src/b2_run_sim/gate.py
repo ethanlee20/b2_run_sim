@@ -32,14 +32,18 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 from . import api
 from .model import (
     Campaign,
-    RunPaths,
-    Trial,
     atomic_write,
     file_sha256,
     format_error,
 )
 from .params import ProfileParamsSchema
-from .runner import LSF_TIMEOUT_SEC, query_lsf, refresh_run
+from .runner import (
+    LSF_LIVE_STATES,
+    LSF_TIMEOUT_SEC,
+    active_job_ids,
+    query_lsf,
+    refresh_run,
+)
 
 DEFAULT_GATE_DIR = Path("~/b2_ai_gate")
 DEFAULT_WORK_DIR = Path("~/ai_work")
@@ -76,6 +80,66 @@ FORBIDDEN_DEC_RE = re.compile(
     r"(^|[\s/\\])\.\.([\s/\\]|$)|(^|[\s\"'])/[A-Za-z0-9_.-]+/|\.ssh",
     re.IGNORECASE,
 )
+
+
+AUTHORIZED_KEYS_OPTS = (
+    "no-port-forwarding",
+    "no-X11-forwarding",
+    "no-agent-forwarding",
+    "no-pty",
+    "no-user-rc",
+)
+
+
+def authorized_keys_prefix(dispatch_path: Path | str) -> str:
+    opts = ",".join(AUTHORIZED_KEYS_OPTS)
+    return f'command="{dispatch_path}",{opts}'
+
+
+@dataclass(frozen=True)
+class ProfilePaths:
+    root: Path
+
+    @property
+    def sim(self) -> Path:
+        return self.root / "steer_sim.py"
+
+    @property
+    def recon(self) -> Path:
+        return self.root / "steer_recon.py"
+
+    @property
+    def params_schema(self) -> Path:
+        return self.root / "params_schema.yaml"
+
+    @property
+    def description(self) -> Path:
+        return self.root / "description.txt"
+
+
+def install_readonly(src: Path | str, dst: Path) -> Path:
+    """Copy a human-reviewed file into ``gate_dir`` and mark it read-only."""
+    sp = Path(src).expanduser().resolve()
+    if not sp.is_file():
+        raise FileNotFoundError(f"File not found: {sp}")
+    try:
+        if dst.exists():
+            os.chmod(dst, 0o600)
+        shutil.copy2(sp, dst)
+        os.chmod(dst, 0o444)
+    except OSError:
+        shutil.copy2(sp, dst)
+    return dst
+
+
+def _iter_campaigns(work_dir: Path) -> list[Path]:
+    if not work_dir.is_dir():
+        return []
+    return [
+        p
+        for p in sorted(work_dir.iterdir())
+        if p.is_dir() and not p.is_symlink() and NAME_RE.match(p.name)
+    ]
 
 
 class GateConfig(BaseModel):
@@ -177,16 +241,16 @@ def _iter_profile_names(gate_dir: Path) -> list[str]:
 
 
 def _profile_files(gate_dir: Path, name: str) -> tuple[Path, Path]:
-    pdir = _safe(gate_dir / "profiles", _name(name, "profile"))
-    sim = _safe(pdir, "steer_sim.py")
-    rec = _safe(pdir, "steer_recon.py")
+    pp = ProfilePaths(_safe(gate_dir / "profiles", _name(name, "profile")))
+    sim = _safe(pp.root, pp.sim.name)
+    rec = _safe(pp.root, pp.recon.name)
     if not (sim.is_file() and rec.is_file()):
         raise FileNotFoundError(f"Profile {name!r} missing steer_sim/recon.py")
     return sim, rec
 
 
 def _profile_description(pdir: Path) -> str:
-    desc_p = pdir / "description.txt"
+    desc_p = ProfilePaths(pdir).description
     if not desc_p.is_file() or desc_p.is_symlink():
         return ""
     return desc_p.read_text("utf-8").strip()
@@ -195,12 +259,12 @@ def _profile_description(pdir: Path) -> str:
 def _profile_schema(
     pdir: Path,
 ) -> tuple[Path | None, ProfileParamsSchema | None]:
-    schema_p = pdir / "params_schema.yaml"
+    schema_p = ProfilePaths(pdir).params_schema
     if schema_p.is_symlink():
         raise ValueError(f"Symlink forbidden: {schema_p}")
     if not schema_p.is_file():
         return None, None
-    checked = _safe(pdir, "params_schema.yaml")
+    checked = _safe(pdir, schema_p.name)
     return checked, ProfileParamsSchema.load(checked)
 
 
@@ -290,53 +354,29 @@ def _disk_pct(path: Path) -> float:
     return round(100.0 * du.used / max(du.total, 1), 2)
 
 
-def _active_jids(run_dir: Path) -> list[str]:
-    if not run_dir.is_dir():
-        return []
-    jids: set[str] = set()
-    for tdir in RunPaths(run_dir).trial_dirs():
-        if (tdir / "metadata.json").is_file():
-            for job in Trial.load(tdir).jobs:
-                jid = job.job_id or ""
-                if job.state in ("submitted", "running") and jid.isdigit():
-                    jids.add(jid)
-    return sorted(jids)
-
-
 def _has_live_jobs(run_dir: Path) -> bool:
-    jids = _active_jids(run_dir)
+    jids = active_job_ids(run_dir)
     if not jids:
         return False
     live = query_lsf(jids)
-    return live is None or any(
-        s in ("PEND", "RUN", "PSUSP", "USUSP", "SSUSP", "WAIT")
-        for s in live.values()
-    )
+    return live is None or any(s in LSF_LIVE_STATES for s in live.values())
 
 
 def _live_active_job_count(work_dir: Path) -> int:
-    if not work_dir.is_dir():
-        return 0
     jids: set[str] = set()
-    for cdir in work_dir.iterdir():
-        if not cdir.is_dir() or cdir.is_symlink() or not NAME_RE.match(cdir.name):
-            continue
+    for cdir in _iter_campaigns(work_dir):
         ddir = cdir / "data"
         if not ddir.is_dir() or ddir.is_symlink():
             continue
         for sdir in ddir.iterdir():
             if sdir.is_dir() and not sdir.is_symlink():
-                jids.update(_active_jids(sdir))
+                jids.update(active_job_ids(sdir))
     if not jids:
         return 0
     live = query_lsf(sorted(jids))
     if live is None:
         return len(jids)
-    return sum(
-        1
-        for s in live.values()
-        if s in ("PEND", "RUN", "PSUSP", "USUSP", "SSUSP", "WAIT")
-    )
+    return sum(1 for s in live.values() if s in LSF_LIVE_STATES)
 
 
 # --- Human setup (never reachable over the restricted SSH key) --------------
@@ -432,32 +472,27 @@ def gate_init(
     wd = Path(work_dir).expanduser().resolve()
     if (gd / "gate.yaml").exists() and not overwrite:
         raise FileExistsError(f"Gate already exists: {gd / 'gate.yaml'}")
-    if setup_script and b2_release:
-        raise ValueError("Specify at most one of setup_script or b2_release")
-    if b2_tools and not b2_release:
-        raise ValueError("b2_tools requires b2_release")
 
-    setup_s = str(Path(setup_script).expanduser().resolve()) if setup_script else None
-    if setup_s and not Path(setup_s).is_file():
-        raise FileNotFoundError(f"setup_script not found: {setup_s}")
-
-    b2_tools_s: str | None = None
-    if b2_release is not None:
-        if not RELEASE_RE.match(b2_release):
-            raise ValueError(f"Invalid b2_release: {b2_release!r}")
-        tools_p = Path(
-            b2_tools if b2_tools is not None else DEFAULT_B2_TOOLS
-        ).expanduser().resolve()
-        if not tools_p.is_file():
-            raise FileNotFoundError(f"b2setup not found: {tools_p}")
-        b2_tools_s = str(tools_p)
+    setup_s = (
+        str(Path(setup_script).expanduser().resolve()) if setup_script else None
+    )
+    b2_tools_s = (
+        str(
+            Path(
+                b2_tools if b2_tools is not None else DEFAULT_B2_TOOLS
+            ).expanduser().resolve()
+        )
+        if b2_release is not None
+        else (
+            str(Path(b2_tools).expanduser().resolve())
+            if b2_tools is not None
+            else None
+        )
+    )
 
     lsf_s: str | None
     if lsf_profile is not None and str(lsf_profile) != "":
-        lsf_p = Path(lsf_profile).expanduser().resolve()
-        if not lsf_p.is_file():
-            raise FileNotFoundError(f"lsf_profile not found: {lsf_p}")
-        lsf_s = str(lsf_p)
+        lsf_s = str(Path(lsf_profile).expanduser().resolve())
     elif lsf_profile is None and auto_lsf_profile:
         lsf_s = _detect_lsf_profile()
     else:
@@ -479,6 +514,13 @@ def gate_init(
         max_retries=max_retries,
         allowed_queues=allowed_queues or ["s", "l"],
     )
+    for label, pstr in (
+        ("setup_script", cfg.setup_script),
+        ("b2setup", cfg.b2_tools),
+        ("lsf_profile", cfg.lsf_profile),
+    ):
+        if pstr and not Path(pstr).is_file():
+            raise FileNotFoundError(f"{label} not found: {pstr}")
     (gd / "profiles").mkdir(parents=True, exist_ok=True)
     wd.mkdir(parents=True, exist_ok=True)
     atomic_write(gd / "gate.yaml", yaml.safe_dump(cfg.model_dump(), sort_keys=False))
@@ -517,10 +559,7 @@ def gate_init(
         "b2_release": b2_release,
         "setup_script": setup_s,
         "verification": verification,
-        "authorized_keys_prefix": (
-            f'command="{dispatch}",no-port-forwarding,'
-            "no-X11-forwarding,no-agent-forwarding,no-pty,no-user-rc"
-        ),
+        "authorized_keys_prefix": authorized_keys_prefix(dispatch),
     }
 
 
@@ -536,51 +575,35 @@ def gate_add_profile(
 ) -> dict[str, Any]:
     """Install a human-reviewed steering pair read-only under ``profiles/``."""
     gd = Path(GateConfig.load(gate_dir).gate_dir).expanduser().resolve()
-    pdir = _safe(gd / "profiles", _name(name, "profile"))
-    if pdir.exists() and not overwrite:
+    pp = ProfilePaths(_safe(gd / "profiles", _name(name, "profile")))
+    if pp.root.exists() and not overwrite:
         raise FileExistsError(f"Profile {name!r} already exists")
-    schema_src: Path | None = None
     if params_schema is not None:
         schema_src = Path(params_schema).expanduser().resolve()
         if not schema_src.is_file():
             raise FileNotFoundError(f"params_schema not found: {schema_src}")
         ProfileParamsSchema.load(schema_src)
-    pdir.mkdir(parents=True, exist_ok=True)
-    sim_dst, rec_dst = pdir / "steer_sim.py", pdir / "steer_recon.py"
-    copies: list[tuple[Path | str, Path]] = [
-        (sim_steer, sim_dst),
-        (recon_steer, rec_dst),
-    ]
-    schema_dst = pdir / "params_schema.yaml"
-    if schema_src is not None:
-        copies.append((schema_src, schema_dst))
-    elif overwrite and schema_dst.exists():
+    pp.root.mkdir(parents=True, exist_ok=True)
+    install_readonly(sim_steer, pp.sim)
+    install_readonly(recon_steer, pp.recon)
+    if params_schema is not None:
+        install_readonly(params_schema, pp.params_schema)
+    elif overwrite and pp.params_schema.exists():
         try:
-            os.chmod(schema_dst, 0o600)
+            os.chmod(pp.params_schema, 0o600)
         except OSError:
             pass
-        schema_dst.unlink()
-    for src, dst in copies:
-        sp = Path(src).expanduser().resolve()
-        if not sp.is_file():
-            raise FileNotFoundError(f"Steering file not found: {sp}")
-        try:
-            if dst.exists():
-                os.chmod(dst, 0o600)
-            shutil.copy2(sp, dst)
-            os.chmod(dst, 0o444)
-        except OSError:
-            shutil.copy2(sp, dst)
+        pp.params_schema.unlink()
     if description:
-        atomic_write(pdir / "description.txt", description.strip() + "\n")
+        atomic_write(pp.description, description.strip() + "\n")
     res: dict[str, Any] = {
         "ok": True,
         "profile": name,
-        "sim_sha256": file_sha256(sim_dst),
-        "recon_sha256": file_sha256(rec_dst),
+        "sim_sha256": file_sha256(pp.sim),
+        "recon_sha256": file_sha256(pp.recon),
     }
-    if schema_src is not None:
-        res["params_schema_sha256"] = file_sha256(schema_dst)
+    if params_schema is not None:
+        res["params_schema_sha256"] = file_sha256(pp.params_schema)
     return res
 
 
@@ -607,9 +630,7 @@ def _verb_info(ctx: _VerbCtx, args: list[str]) -> dict[str, Any]:
     profs = _iter_profile_names(ctx.gd)
     prof_details = {name: _profile_summary(ctx.gd, name) for name in profs}
     camps: dict[str, Any] = {}
-    for cdir in sorted(ctx.wd.iterdir()) if ctx.wd.is_dir() else []:
-        if not cdir.is_dir() or cdir.is_symlink() or not NAME_RE.match(cdir.name):
-            continue
+    for cdir in _iter_campaigns(ctx.wd):
         ddir, edir = cdir / "data", cdir / "exports"
         camps[cdir.name] = {
             "splits": sorted(p.name for p in ddir.iterdir() if p.is_dir())
@@ -677,16 +698,10 @@ def _verb_put_dec(ctx: _VerbCtx, args: list[str]) -> dict[str, Any]:
     text = raw.decode("utf-8")
     _validate_dec_text(text)
     cdir = _safe(ctx.wd, camp)
-    if not cdir.exists() and ctx.wd.is_dir():
-        existing_camps = sum(
-            1
-            for p in ctx.wd.iterdir()
-            if p.is_dir() and not p.is_symlink() and NAME_RE.match(p.name)
+    if not cdir.exists() and len(_iter_campaigns(ctx.wd)) >= ctx.cfg.max_campaigns:
+        raise RuntimeError(
+            f"Campaign limit reached ({ctx.cfg.max_campaigns})"
         )
-        if existing_camps >= ctx.cfg.max_campaigns:
-            raise RuntimeError(
-                f"Campaign limit reached ({ctx.cfg.max_campaigns})"
-            )
     ddir = cdir / "data"
     if ddir.is_dir() and not ddir.is_symlink():
         for sdir in ddir.iterdir():
@@ -858,7 +873,7 @@ def _verb_cancel(ctx: _VerbCtx, args: list[str]) -> dict[str, Any]:
     _require_args("cancel", args, 2)
     rdir = _safe(ctx.wd, _name(args[0]), "data", _name(args[1]))
     refresh_run(rdir, query_lsf_queue=True)
-    jids = _active_jids(rdir)
+    jids = active_job_ids(rdir)
     if not jids:
         return {"ok": True, "killed_job_ids": []}
     proc = run(

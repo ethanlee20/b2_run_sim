@@ -1,9 +1,9 @@
 """Human-only admin tools, diagnostics, and diff-review helpers for the gate.
 
 Never imported by the SSH verb dispatcher so ``gate.py`` stays minimal and
-auditable. Diagnostic helpers (``gate_doctor``, ``gate_ssh_config``,
-``gate_diff_profile``) are read-only; ``gate_update_profile`` mutates only
-when ``apply=True`` is explicitly passed.
+auditable. Diagnostic helpers (``gate_doctor``, ``gate_ssh_config``) are
+read-only; ``gate_update_profile`` previews a unified diff by default and
+mutates only when ``apply=True`` is explicitly passed.
 """
 
 from __future__ import annotations
@@ -21,28 +21,26 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .gate import (
+    AUTHORIZED_KEYS_OPTS,
     DEFAULT_GATE_DIR,
     NAME_RE,
     GateConfig,
+    ProfilePaths,
     _disk_pct,
     _name,
     _profile_description,
     _profile_files,
     _profile_schema,
     _safe,
+    authorized_keys_prefix,
+    install_readonly,
 )
 from .model import atomic_write, file_sha256
 from .params import ProfileParamsSchema
 
 CheckStatus = Literal["pass", "warn", "fail", "skip"]
 
-REQUIRED_AUTH_OPTS = (
-    "no-port-forwarding",
-    "no-X11-forwarding",
-    "no-agent-forwarding",
-    "no-pty",
-    "no-user-rc",
-)
+REQUIRED_AUTH_OPTS = AUTHORIZED_KEYS_OPTS
 UNSAFE_RESTRICT_OVERRIDES = frozenset(
     {"port-forwarding", "X11-forwarding", "agent-forwarding", "pty", "user-rc"}
 )
@@ -608,10 +606,7 @@ def gate_ssh_config(
             "\n".join([f"Host {al}", f"    HostName {h}", f"    User {u}", *common])
         )
 
-    t_prefix = (
-        f'command="{disp}",no-port-forwarding,'
-        "no-X11-forwarding,no-agent-forwarding,no-pty,no-user-rc"
-    )
+    t_prefix = authorized_keys_prefix(disp)
     return {
         "ok": True,
         "alias": al,
@@ -716,75 +711,8 @@ def _diff_text(
     }
 
 
-def gate_diff_profile(
-    gate_dir: Path | str,
-    name: str,
-    *,
-    sim: Path | str | None = None,
-    recon: Path | str | None = None,
-    params_schema: Path | str | None = None,
-    description: str | None = None,
-) -> dict[str, Any]:
-    """Compare proposed steering/schema edits against an installed profile."""
-    if all(x is None for x in (sim, recon, params_schema, description)):
-        raise ValueError(
-            "Provide at least one of sim, recon, params_schema, or description"
-        )
-    gd = Path(GateConfig.load(gate_dir).gate_dir).expanduser().resolve()
-    pname = _name(name, "profile")
-    sim_cur, rec_cur = _profile_files(gd, pname)
-    pdir = sim_cur.parent
-    schema_cur, _ = _profile_schema(pdir)
-
-    files: dict[str, dict[str, Any]] = {}
-    for key, fname, cur_p, prop in (
-        ("sim", "steer_sim.py", sim_cur, sim),
-        ("recon", "steer_recon.py", rec_cur, recon),
-        ("params_schema", "params_schema.yaml", schema_cur, params_schema),
-    ):
-        if prop is None:
-            continue
-        sp = Path(prop).expanduser().resolve()
-        if not sp.is_file():
-            raise FileNotFoundError(f"Proposed {key} file not found: {sp}")
-        if key == "params_schema":
-            ProfileParamsSchema.load(sp)
-        old_text = (
-            "" if cur_p is None or not cur_p.is_file() else cur_p.read_text("utf-8")
-        )
-        old_sha = None if cur_p is None or not cur_p.is_file() else file_sha256(cur_p)
-        new_text = sp.read_text("utf-8")
-        files[key] = _diff_text(
-            old_text,
-            new_text,
-            label=fname,
-            old_sha=old_sha,
-            new_sha=file_sha256(sp),
-        )
-
-    if description is not None:
-        old_desc = _profile_description(pdir)
-        new_desc = description.strip()
-        old_d = (old_desc + "\n") if old_desc else ""
-        new_d = (new_desc + "\n") if new_desc else ""
-        files["description"] = _diff_text(
-            old_d,
-            new_d,
-            label="description.txt",
-            old_sha=None,
-            new_sha=None,
-        )
-
-    return {
-        "ok": True,
-        "profile": pname,
-        "changed": any(entry["changed"] for entry in files.values()),
-        "files": files,
-    }
-
-
 def format_profile_diff_raw(payload: dict[str, Any]) -> str:
-    """Format ``gate_diff_profile`` / ``gate_update_profile`` for human review."""
+    """Format ``gate_update_profile`` output as a human-readable diff."""
     status = (
         "APPLIED"
         if payload.get("applied")
@@ -816,36 +744,70 @@ def gate_update_profile(
     description: str | None = None,
     apply: bool = False,
 ) -> dict[str, Any]:
-    """Review (dry-run) or apply partial updates to an installed profile."""
-    diff_res = gate_diff_profile(
-        gate_dir,
-        name,
-        sim=sim,
-        recon=recon,
-        params_schema=params_schema,
-        description=description,
-    )
-    if not apply:
-        return {**diff_res, "applied": False}
-
+    """Preview unified diff (default dry-run) or apply partial profile edits."""
+    if all(x is None for x in (sim, recon, params_schema, description)):
+        raise ValueError(
+            "Provide at least one of sim, recon, params_schema, or description"
+        )
     gd = Path(GateConfig.load(gate_dir).gate_dir).expanduser().resolve()
-    pdir = _safe(gd / "profiles", _name(name, "profile"))
-    for src, dst in (
-        (sim, pdir / "steer_sim.py"),
-        (recon, pdir / "steer_recon.py"),
-        (params_schema, pdir / "params_schema.yaml"),
-    ):
-        if src is None:
-            continue
-        sp = Path(src).expanduser().resolve()
-        try:
-            if dst.exists():
-                os.chmod(dst, 0o600)
-            shutil.copy2(sp, dst)
-            os.chmod(dst, 0o444)
-        except OSError:
-            shutil.copy2(sp, dst)
-    if description is not None:
-        atomic_write(pdir / "description.txt", description.strip() + "\n")
+    pname = _name(name, "profile")
+    sim_cur, rec_cur = _profile_files(gd, pname)
+    pp = ProfilePaths(_safe(gd / "profiles", pname))
+    schema_cur, _ = _profile_schema(pp.root)
 
-    return {**diff_res, "applied": True}
+    files: dict[str, dict[str, Any]] = {}
+    for key, fname, cur_p, prop in (
+        ("sim", pp.sim.name, sim_cur, sim),
+        ("recon", pp.recon.name, rec_cur, recon),
+        ("params_schema", pp.params_schema.name, schema_cur, params_schema),
+    ):
+        if prop is None:
+            continue
+        sp = Path(prop).expanduser().resolve()
+        if not sp.is_file():
+            raise FileNotFoundError(f"Proposed {key} file not found: {sp}")
+        if key == "params_schema":
+            ProfileParamsSchema.load(sp)
+        has_cur = cur_p is not None and cur_p.is_file()
+        old_text = cur_p.read_text("utf-8") if has_cur else ""
+        old_sha = file_sha256(cur_p) if has_cur else None
+        files[key] = _diff_text(
+            old_text,
+            sp.read_text("utf-8"),
+            label=fname,
+            old_sha=old_sha,
+            new_sha=file_sha256(sp),
+        )
+
+    if description is not None:
+        old_desc = _profile_description(pp.root)
+        new_desc = description.strip()
+        files["description"] = _diff_text(
+            (old_desc + "\n") if old_desc else "",
+            (new_desc + "\n") if new_desc else "",
+            label=pp.description.name,
+            old_sha=None,
+            new_sha=None,
+        )
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "profile": pname,
+        "changed": any(entry["changed"] for entry in files.values()),
+        "applied": False,
+        "files": files,
+    }
+    if not apply:
+        return result
+
+    for src, dst in (
+        (sim, pp.sim),
+        (recon, pp.recon),
+        (params_schema, pp.params_schema),
+    ):
+        if src is not None:
+            install_readonly(src, dst)
+    if description is not None:
+        atomic_write(pp.description, description.strip() + "\n")
+    result["applied"] = True
+    return result

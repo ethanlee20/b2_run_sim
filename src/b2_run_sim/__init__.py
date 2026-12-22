@@ -21,7 +21,6 @@ from .gate import (
     gate_init,
 )
 from .gate_admin import (
-    gate_diff_profile,
     gate_doctor,
     gate_ssh_config,
     gate_update_profile,
@@ -67,7 +66,6 @@ __all__ = [
     "resolve_run_dir",
     "gate_init",
     "gate_add_profile",
-    "gate_diff_profile",
     "gate_update_profile",
     "gate_dispatch",
     "gate_doctor",
