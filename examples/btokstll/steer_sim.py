@@ -1,58 +1,44 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+"""Example generator-level basf2 simulation for B0 -> K*0 mu+ mu-."""
 
-# based off of Alexei's steering file
-
-
+import argparse
 import os
-import sys
 
 import basf2 as b2
-import mdst as mdst
-import glob as glob
+import mdst
 
-dec_file_path = sys.argv[1]
-out_file_path = sys.argv[2]
-num_events = int(sys.argv[3])
 
-seed = os.environ.get("B2_RUN_SIM_SEED")
-if seed is not None:
-    b2.set_random_seed(int(seed))
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Generator-level simulation for B0 -> K*0 mu+ mu-."
+    )
+    parser.add_argument("dec_file", help="EvtGen user decay file path.")
+    parser.add_argument("output_file", help="Output mdst ROOT file path.")
+    parser.add_argument(
+        "num_events", type=int, help="Number of events to generate."
+    )
+    return parser.parse_args()
 
-print("\n-- Simulation Configuration --")
-print(f"Decay file: {dec_file_path}")
-print(f"Output file: {out_file_path}")
-print(f"Number of events: {num_events}")
-print("-----------------------\n")
 
-# background (collision) files
-bg = glob.glob(
-    "/group/belle2/dataprod/BGOverlay/early_phase3/release-06-00-05/overlay/BGx1/set0/*.root"
-)
-# background if running locally
-bg_local = glob.glob(
-    "/group/belle2/dataprod/BGOverlay/early_phase3/release-06-00-05/overlay/BGx1/set0/*.root"
-)
+def main() -> None:
+    args = parse_args()
 
-# set database conditions (in addition to default)
-b2.conditions.prepend_globaltag("mc_production_MC15ri_a")
+    seed = os.environ.get("B2_RUN_SIM_SEED")
+    if seed is not None:
+        b2.set_random_seed(int(seed))
 
-print("Create path")
-main = b2.Path()
+    b2.conditions.prepend_globaltag("mc_production_MC15ri_a")
 
-# default to early phase 3 (exp=1003), run 0
-print("Add EventInfoSetter")
-main.add_module("EventInfoSetter", expList=1003, runList=0, evtNumList=num_events)
+    path = b2.Path()
+    path.add_module(
+        "EventInfoSetter", expList=1003, runList=0, evtNumList=args.num_events
+    )
+    path.add_module("EvtGenInput", userDECFile=b2.find_file(args.dec_file))
+    mdst.add_mdst_output(path=path, filename=args.output_file)
 
-# generate events from decfile
-print("Add EvtGenInput")
-main.add_module("EvtGenInput", userDECFile=b2.find_file(dec_file_path))
+    b2.process(path)
+    print(b2.statistics)
 
-# Finally add mdst output (file name overwritten on the grid)
-print("Add mdst output")
-mdst.add_mdst_output(path=main, filename=str(out_file_path))
 
-# process events and print call statistics
-print("Process")
-b2.process(path=main)
-print(b2.statistics)
+if __name__ == "__main__":
+    main()
